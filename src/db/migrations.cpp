@@ -171,6 +171,15 @@ ALTER TABLE webhooks ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_webhooks_shared ON webhooks(is_shared, is_default, is_enabled);
 )SQL";
 
+constexpr std::string_view kMigrationV3 = R"SQL(
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at INTEGER NOT NULL
+);
+)SQL";
+
 }  // namespace
 
 Result<int> run_migrations(SqliteConn& conn) {
@@ -198,6 +207,7 @@ Result<int> run_migrations(SqliteConn& conn) {
   const std::vector<Migration> migrations = {
       {1, kMigrationV1},
       {2, kMigrationV2},
+      {3, kMigrationV3},
   };
 
   for (const auto& m : migrations) {

@@ -37,16 +37,29 @@ class E2EMockLlmTransport final : public llm::http_transport {
   std::atomic<int> calls{0};
   std::mutex mu;
   std::vector<std::string> request_bodies;
+  std::vector<std::string> auth_headers;
 
   llm::task<llm::result<llm::http_response>> execute(llm::http_request request) override {
     ++calls;
     {
       std::lock_guard lock(mu);
       request_bodies.push_back(request.body);
+      std::string auth;
+      for (const auto& h : request.headers) {
+        if (h.name == "Authorization" || h.name == "authorization") {
+          auth = h.value;
+          break;
+        }
+      }
+      auth_headers.push_back(std::move(auth));
     }
     std::string reply = "LLM summary fallback";
     if (request.body.find("Reflection enables compile-time introspection") != std::string::npos) {
       reply = "LLM abstract of C++26 post.";
+    } else if (request.body.find("只回答 true 或 false") != std::string::npos) {
+      reply = "true";
+    } else if (request.body.find("Rust 1.90") != std::string::npos) {
+      reply = "Rust 1.90 带来了显著的编译性能优化。";
     }
 
     nlohmann::json body = {
@@ -912,6 +925,273 @@ TEST(SharedTeamChannelAndPrivacyTest, AdminGroupChannelAutoBindFilterAndRedactio
   io_threads.clear();
   database->shutdown();
 
+  std::filesystem::remove(tmp_db);
+  std::filesystem::remove(tmp_db.string() + "-wal");
+  std::filesystem::remove(tmp_db.string() + "-shm");
+}
+
+TEST(AdminLlmPersistenceTest, EditEncryptPersistHotReloadAndTestPresets) {
+  const auto tmp_db = std::filesystem::temp_directory_path() / "rsscat_test_admin_llm.db";
+  std::filesystem::remove(tmp_db);
+  std::filesystem::remove(tmp_db.string() + "-wal");
+  std::filesystem::remove(tmp_db.string() + "-shm");
+
+  auto db_res = db::Database::open(tmp_db.string());
+  ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+  auto database = *db_res;
+
+  boost::asio::io_context ioc(4);
+
+  auto cfg = make_e2e_config(tmp_db.string());
+  cfg.llm = config::LlmConfig{};
+  cfg.llm.default_abstract_preset.clear();
+
+  auto http_client = std::make_shared<http::HttpClient>();
+  auto oauth_service = std::make_shared<auth::OAuthService>(cfg, database, http_client);
+  auto llm_transport = std::make_shared<E2EMockLlmTransport>();
+  auto llm_service =
+      std::make_shared<llm_svc::LlmService>(cfg.llm, database, llm_transport, "default");
+  auto article_fetcher =
+      std::make_shared<article::ArticleFetcher>(http_client, cfg.security.parsed_feed_allow_cidrs);
+  auto dsl_engine = std::make_shared<dsl::DslEngine>(llm_service, article_fetcher);
+  auto delivery_worker = std::make_shared<webhook::DeliveryWorker>(
+      ioc, database, http_client, cfg.security.parsed_webhook_allow_cidrs);
+  auto feed_poller = std::make_shared<poller::FeedPoller>(
+      ioc, cfg.security, database, http_client, dsl_engine, delivery_worker);
+
+  auto app_ctx = std::make_shared<api::AppContext>();
+  app_ctx->config = cfg;
+  app_ctx->db = database;
+  app_ctx->oauth = oauth_service;
+  app_ctx->llm = llm_service;
+  app_ctx->dsl = dsl_engine;
+  app_ctx->delivery_worker = delivery_worker;
+  app_ctx->poller = feed_poller;
+
+  http::ServerOptions api_opts;
+  api_opts.bind = "127.0.0.1";
+  api_opts.port = 0;
+  http::HttpServer api_server(ioc, api_opts, api::build_router(app_ctx));
+  ASSERT_TRUE(api_server.start().has_value());
+  const std::string api_base = "http://127.0.0.1:" + std::to_string(api_server.bound_port());
+
+  const auto admin = create_test_user_session(database, "sub-llm-admin", "admin@llm.test", "Admin", true);
+  const auto member = create_test_user_session(database, "sub-llm-member", "user@llm.test", "Member", false);
+
+  auto work_guard = boost::asio::make_work_guard(ioc);
+  std::vector<std::jthread> io_threads;
+  for (int i = 0; i < 2; ++i) {
+    io_threads.emplace_back([&ioc] { ioc.run(); });
+  }
+
+  auto api_call = [&](std::string method, std::string path, const SessionCreds* creds,
+                      const nlohmann::json& json_body = nullptr) -> http::ClientResponse {
+    http::ClientRequest req;
+    req.method = std::move(method);
+    req.url = api_base + path;
+    req.ssrf_check = false;
+    req.max_redirects = 0;
+    if (creds) {
+      req.headers.emplace_back("Cookie", creds->cookie_header);
+      if (req.method != "GET" && req.method != "HEAD") {
+        req.headers.emplace_back("X-CSRF-Token", creds->csrf_token);
+      }
+    }
+    if (!json_body.is_null()) {
+      req.headers.emplace_back("Content-Type", "application/json");
+      req.body = json_body.dump();
+    }
+    auto fut = boost::asio::co_spawn(ioc, http_client->send(std::move(req)), boost::asio::use_future);
+    auto res = fut.get();
+    EXPECT_TRUE(res.has_value()) << (res ? "" : res.error().message);
+    return res ? *res : http::ClientResponse{};
+  };
+
+  // 1. Initial empty state
+  auto init_r = api_call("GET", "/api/v1/admin/llm", &admin);
+  ASSERT_EQ(init_r.status, 200);
+  auto init_j = nlohmann::json::parse(init_r.body);
+  EXPECT_EQ(init_j["source"].get<std::string>(), "default");
+  EXPECT_EQ(init_j["default_abstract_preset"].get<std::string>(), "");
+  EXPECT_TRUE(init_j["presets"].empty());
+
+  // 2. Non-admin forbidden
+  EXPECT_EQ(api_call("PUT", "/api/v1/admin/llm", &member, nlohmann::json::object()).status, 403);
+  EXPECT_EQ(api_call("POST", "/api/v1/admin/llm/test", &member, nlohmann::json{{"preset", "default"}}).status,
+            403);
+
+  // 3. Invalid config returns 400
+  auto bad_r = api_call(
+      "PUT", "/api/v1/admin/llm", &admin,
+      nlohmann::json{
+          {"default_abstract_preset", "default"},
+          {"providers", nlohmann::json::array()},
+          {"presets", nlohmann::json::array({
+                          {
+                              {"name", "default"},
+                              {"provider", "missing_provider"},
+                              {"model", "gpt-4o-mini"},
+                              {"mode", "text"},
+                          },
+                      })},
+      });
+  EXPECT_EQ(bad_r.status, 400) << bad_r.body;
+
+  // 4. Admin saves provider + text & bool presets with secret API key
+  const std::string secret_key = "sk-admin-persisted-secret-9999";
+  nlohmann::json save_payload = {
+      {"default_abstract_preset", "default"},
+      {"max_concurrent_requests", 6},
+      {"max_calls_per_user_per_hour", 90},
+      {"max_calls_per_article", 4},
+      {"providers", nlohmann::json::array({
+                        {
+                            {"name", "deepseek"},
+                            {"protocol", "openai_chat"},
+                            {"base_url", "https://api.deepseek.test/v1"},
+                            {"api_key", secret_key},
+                            {"timeout_ms", 45000},
+                            {"max_retries", 1},
+                            {"chat_prefer_max_completion_tokens", false},
+                            {"openrouter_extensions", false},
+                            {"extra_headers", {{"X-Team", "Merak"}}},
+                        },
+                    })},
+      {"presets", nlohmann::json::array({
+                      {
+                          {"name", "default"},
+                          {"provider", "deepseek"},
+                          {"model", "deepseek-chat"},
+                          {"mode", "text"},
+                          {"description", "中文摘要"},
+                          {"system_prompt", "用一句话总结。"},
+                          {"user_prompt_template", ""},
+                          {"max_tokens", 200},
+                          {"temperature", 0.3},
+                          {"reasoning_effort", ""},
+                          {"max_input_chars", 12000},
+                      },
+                      {
+                          {"name", "security"},
+                          {"provider", "deepseek"},
+                          {"model", "deepseek-chat"},
+                          {"mode", "bool"},
+                          {"description", "判断是否安全相关"},
+                          {"system_prompt", "判断是否为安全文章，只回答 true 或 false。"},
+                          {"user_prompt_template", ""},
+                          {"max_tokens", 16},
+                          {"temperature", 0.0},
+                          {"reasoning_effort", ""},
+                          {"max_input_chars", 8000},
+                      },
+                  })},
+  };
+
+  auto save_r = api_call("PUT", "/api/v1/admin/llm", &admin, save_payload);
+  ASSERT_EQ(save_r.status, 200) << save_r.body;
+  EXPECT_EQ(save_r.body.find(secret_key), std::string::npos);
+  auto save_j = nlohmann::json::parse(save_r.body);
+  EXPECT_TRUE(save_j["saved"].get<bool>());
+  EXPECT_EQ(save_j["llm"]["source"].get<std::string>(), "database");
+  EXPECT_EQ(save_j["llm"]["default_abstract_preset"].get<std::string>(), "default");
+  ASSERT_EQ(save_j["llm"]["providers"].size(), 1U);
+  EXPECT_TRUE(save_j["llm"]["providers"][0]["has_api_key"].get<bool>());
+  EXPECT_EQ(save_j["llm"]["providers"][0]["extra_headers"]["X-Team"].get<std::string>(), "Merak");
+
+  // Verify raw SQLite storage is encrypted (no plaintext key!)
+  auto raw_db = database->sync([](db::Repository& repo) {
+    return repo.get_app_setting(llm_svc::kDbSettingsKey);
+  });
+  ASSERT_TRUE(raw_db.has_value());
+  ASSERT_TRUE(raw_db->has_value());
+  EXPECT_EQ((*raw_db)->find(secret_key), std::string::npos);
+  EXPECT_NE((*raw_db)->find("enc:v1:"), std::string::npos);
+
+  // Verify member-facing /api/v1/dsl/reference immediately sees new presets (without leaking keys)
+  auto ref_r = api_call("GET", "/api/v1/dsl/reference", &member);
+  ASSERT_EQ(ref_r.status, 200);
+  EXPECT_EQ(ref_r.body.find(secret_key), std::string::npos);
+  auto ref_j = nlohmann::json::parse(ref_r.body);
+  EXPECT_EQ(ref_j["llm"]["default_abstract_preset"].get<std::string>(), "default");
+  EXPECT_EQ(ref_j["llm"]["presets"].size(), 2U);
+
+  // 5. Live preset test works for both text & bool modes and uses decrypted API key
+  auto test_text = api_call("POST", "/api/v1/admin/llm/test", &admin,
+                            nlohmann::json{{"preset", "default"}, {"text", "Rust 1.90 发布"}});
+  ASSERT_EQ(test_text.status, 200) << test_text.body;
+  auto ttj = nlohmann::json::parse(test_text.body);
+  EXPECT_TRUE(ttj["ok"].get<bool>());
+  EXPECT_EQ(ttj["mode"].get<std::string>(), "text");
+  EXPECT_NE(ttj["output"].get<std::string>().find("Rust 1.90"), std::string::npos);
+
+  auto test_bool = api_call("POST", "/api/v1/admin/llm/test", &admin,
+                            nlohmann::json{{"preset", "security"}, {"text", "CTF Web Writeup"}});
+  ASSERT_EQ(test_bool.status, 200) << test_bool.body;
+  auto tbj = nlohmann::json::parse(test_bool.body);
+  EXPECT_TRUE(tbj["ok"].get<bool>());
+  EXPECT_EQ(tbj["mode"].get<std::string>(), "bool");
+  EXPECT_TRUE(tbj["bool_result"].get<bool>());
+
+  {
+    std::lock_guard lock(llm_transport->mu);
+    ASSERT_GE(llm_transport->auth_headers.size(), 2U);
+    EXPECT_EQ(llm_transport->auth_headers.back(), "Bearer " + secret_key);
+  }
+
+  // 6. Rename provider & omit api_key -> existing secret is preserved!
+  save_payload["providers"][0]["previous_name"] = "deepseek";
+  save_payload["providers"][0]["name"] = "deepseek_v2";
+  save_payload["providers"][0]["api_key"] = "";
+  save_payload["presets"][0]["provider"] = "deepseek_v2";
+  save_payload["presets"][1]["provider"] = "deepseek_v2";
+  auto rename_r = api_call("PUT", "/api/v1/admin/llm", &admin, save_payload);
+  ASSERT_EQ(rename_r.status, 200) << rename_r.body;
+  auto rename_j = nlohmann::json::parse(rename_r.body);
+  EXPECT_TRUE(rename_j["llm"]["providers"][0]["has_api_key"].get<bool>());
+
+  auto test_after_rename = api_call("POST", "/api/v1/admin/llm/test", &admin,
+                                    nlohmann::json{{"preset", "default"}, {"text", "Rust 1.90"}});
+  ASSERT_EQ(test_after_rename.status, 200);
+  EXPECT_TRUE(nlohmann::json::parse(test_after_rename.body)["ok"].get<bool>());
+  {
+    std::lock_guard lock(llm_transport->mu);
+    EXPECT_EQ(llm_transport->auth_headers.back(), "Bearer " + secret_key);
+  }
+
+  // 7. Clear API key explicitly
+  save_payload["providers"][0]["previous_name"] = "deepseek_v2";
+  save_payload["providers"][0]["clear_api_key"] = true;
+  auto clear_r = api_call("PUT", "/api/v1/admin/llm", &admin, save_payload);
+  ASSERT_EQ(clear_r.status, 200) << clear_r.body;
+  EXPECT_FALSE(nlohmann::json::parse(clear_r.body)["llm"]["providers"][0]["has_api_key"].get<bool>());
+
+  // Restore secret key before cold-restart persistence verification
+  save_payload["providers"][0]["clear_api_key"] = false;
+  save_payload["providers"][0]["api_key"] = secret_key;
+  ASSERT_EQ(api_call("PUT", "/api/v1/admin/llm", &admin, save_payload).status, 200);
+
+  // 8. Cold restart simulation: deserialize from SQLite and confirm decrypted key & presets
+  api_server.stop();
+  work_guard.reset();
+  io_threads.clear();
+  database->shutdown();
+
+  auto reopened = db::Database::open(tmp_db.string());
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message;
+  auto persisted = (*reopened)->sync([](db::Repository& repo) {
+    return repo.get_app_setting(llm_svc::kDbSettingsKey);
+  });
+  ASSERT_TRUE(persisted.has_value());
+  ASSERT_TRUE(persisted->has_value());
+  auto restored_cfg =
+      llm_svc::deserialize_llm_config_from_db(**persisted, cfg.security.session_secret);
+  ASSERT_TRUE(restored_cfg.has_value()) << restored_cfg.error().message;
+  EXPECT_EQ(restored_cfg->default_abstract_preset, "default");
+  ASSERT_TRUE(restored_cfg->providers.contains("deepseek_v2"));
+  EXPECT_EQ(restored_cfg->providers.at("deepseek_v2").api_key, secret_key);
+  EXPECT_EQ(restored_cfg->presets.size(), 2U);
+
+  (*reopened)->shutdown();
   std::filesystem::remove(tmp_db);
   std::filesystem::remove(tmp_db.string() + "-wal");
   std::filesystem::remove(tmp_db.string() + "-shm");

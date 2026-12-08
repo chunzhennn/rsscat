@@ -148,11 +148,18 @@ dsl::ArticleInput make_sample_article() {
 }  // namespace
 
 TEST(ArticleExtractorTest, TruncateUtf8NeverSplitsCodepoints) {
-  // Each Chinese char is 3 bytes: "你好世界" = 12 bytes
+  // Each Chinese char is 3 bytes: "你好世界" = 12 bytes, 4 codepoints
   const std::string zh = "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C";
   EXPECT_EQ(article::truncate_utf8(zh, 12), zh);
   EXPECT_EQ(article::truncate_utf8(zh, 7), "\xE4\xBD\xA0\xE5\xA5\xBD");  // 6 bytes
   EXPECT_EQ(article::truncate_utf8(zh, 2), "");
+
+  EXPECT_EQ(article::truncate_utf8_chars(zh, 4), zh);
+  EXPECT_EQ(article::truncate_utf8_chars(zh, 2), "\xE4\xBD\xA0\xE5\xA5\xBD");
+  EXPECT_EQ(article::truncate_utf8_chars_ellipsis(zh, 4), zh);
+  EXPECT_EQ(article::truncate_utf8_chars_ellipsis(zh, 3), "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96");
+  const std::string six_zh = zh + "\xE5\x91\x80\xE5\x93\x88";  // 6 chars
+  EXPECT_EQ(article::truncate_utf8_chars_ellipsis(six_zh, 5), "\xE4\xBD\xA0\xE5\xA5\xBD...");
 }
 
 TEST(ArticleExtractorTest, StripAndExtractReadableArticle) {
@@ -294,13 +301,32 @@ TEST(DslEvaluationTest, OperatorsTemplatesMethodsAndShortCircuit) {
   dsl::DslEngine engine(llm, nullptr);
   const auto art = make_sample_article();
 
-  // 1. Blank expressions use defaults
+  // 1. Blank expressions use defaults (and auto-truncate long summaries to 500 UTF-8 chars)
   {
     auto r = run_coro(ioc, engine.evaluate(dsl::RuleSet{}, art));
     ASSERT_TRUE(r.has_value());
     EXPECT_TRUE(r->matched);
     EXPECT_EQ(r->title, art.title);
     EXPECT_EQ(r->description, art.summary);
+
+    // 520 Chinese chars (1560 bytes) -> truncated to 497 Chinese chars + "..."
+    dsl::ArticleInput long_art = art;
+    long_art.summary.clear();
+    for (int i = 0; i < 520; ++i) long_art.summary += "\xE7\x8C\xAB";  // "猫"
+    auto r_long = run_coro(ioc, engine.evaluate(dsl::RuleSet{}, long_art));
+    ASSERT_TRUE(r_long.has_value());
+    EXPECT_EQ(r_long->description.size(), 497U * 3U + 3U);
+    EXPECT_TRUE(r_long->description.ends_with("..."));
+
+    // Explicit truncate(summary, 500) counts UTF-8 characters (not bytes)
+    dsl::ArticleInput exact_art = art;
+    exact_art.summary.clear();
+    for (int i = 0; i < 500; ++i) exact_art.summary += "\xE7\x8C\xAB";
+    dsl::RuleSet trunc_rules;
+    trunc_rules.description_expr = "truncate(summary, 500)";
+    auto r_exact = run_coro(ioc, engine.evaluate(trunc_rules, exact_art));
+    ASSERT_TRUE(r_exact.has_value());
+    EXPECT_EQ(r_exact->description, exact_art.summary);
   }
 
   // 2. Method syntax, template strings, negative indexing, ternary, in / not in, coalesce

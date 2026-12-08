@@ -5,17 +5,33 @@ import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
+  Code2,
   Filter,
   FlaskConical,
   Play,
   Save,
+  Search,
   SlidersHorizontal,
+  Sparkles,
   XCircle,
 } from 'lucide-react';
 import { api, ApiError } from '@/api/client';
 import type { DslPreviewItem, DslValidationIssue } from '@/api/types';
 import { DslEditor, type DslEditorHandle } from '@/components/DslEditor';
 import { ComicButton, PawPrintIcon, PawSwitch, StampBadge } from '@/components/ui';
+import {
+  buildFunctionDocs,
+  DEFAULT_DESCRIPTION_MAX_CHARS,
+  DSL_ARTICLE_VARS,
+  DSL_CONSTANTS,
+  DSL_FEED_VARS,
+  DSL_OPERATOR_GROUPS,
+  DSL_RECIPES,
+  DSL_SHORTCUT_VARS,
+  FUNCTION_CATEGORY_LABELS,
+  type DslFunctionCategory,
+  type DslRecipe,
+} from '@/lib/dslDocs';
 import { CTF_FILTER_PRESETS } from '@/lib/filterPresets';
 import { useMascot } from '@/mascot/MascotContext';
 
@@ -24,6 +40,8 @@ interface SamplePost {
   tagsText: string;
   summary: string;
 }
+
+type DocTab = 'examples' | 'vars' | 'syntax' | 'functions' | 'llm';
 
 const SAMPLE_CTF_POST: SamplePost = {
   title: '强网杯 Web 反序列化 Writeup',
@@ -37,22 +55,18 @@ const SAMPLE_LIFE_POST: SamplePost = {
   summary: '难得周末休息一天，打卡了学校旁边新开的火锅店，顺便拍了几张猫猫照片。',
 };
 
-const VARIABLE_DESCRIPTIONS: Array<{ token: string; label: string }> = [
-  { token: 'title', label: '文章标题' },
-  { token: 'tags', label: '文章标签列表' },
-  { token: 'plain_content', label: '文章纯文本正文' },
-  { token: 'summary', label: '文章简介' },
-  { token: 'author', label: '作者名' },
-  { token: 'feed.title', label: '博客名称' },
-];
+const ACTIVE_FIELD_LABELS: Record<'filter_expr' | 'title_expr' | 'description_expr', string> = {
+  filter_expr: '筛选条件',
+  title_expr: '自定义推送标题',
+  description_expr: '自定义推送简介',
+};
 
-const COMMON_SNIPPETS: Array<{ label: string; code: string; desc: string }> = [
-  { label: '排除某标签', code: 'not has_tag("生活")', desc: '跳过带有指定标签的文章' },
-  { label: '包含某标签', code: 'has_tag("CTF")', desc: '只匹配带有指定标签的文章' },
-  { label: '标题不含关键词', code: 'not icontains(title, "日常")', desc: '忽略大小写检查标题是否包含关键词' },
-  { label: '标题正则匹配', code: 'matches(title, "(?i)writeup|ctf")', desc: '用正则表达式匹配标题或正文' },
-  { label: '多个条件组合', code: 'not has_tag("生活") and not icontains(title, "随笔")', desc: '使用 and / or / not 自由组合条件' },
-  { label: '截取摘要字数', code: 'truncate(plain_content, 160)', desc: '把群消息简介控制在合适长度' },
+const DOC_TABS: Array<{ id: DocTab; label: string }> = [
+  { id: 'examples', label: '速查示例' },
+  { id: 'vars', label: '变量与常量' },
+  { id: 'syntax', label: '运算符与语法' },
+  { id: 'functions', label: '内置函数' },
+  { id: 'llm', label: 'LLM 摘要与过滤' },
 ];
 
 export const DslStudioPage: React.FC = () => {
@@ -80,7 +94,12 @@ export const DslStudioPage: React.FC = () => {
   const [maxItems, setMaxItems] = useState(5);
   const [previewResults, setPreviewResults] = useState<DslPreviewItem[]>([]);
   const [previewError, setPreviewError] = useState('');
-  const [showRefDrawer, setShowRefDrawer] = useState(false);
+
+  // Documentation panel state (open by default so users can discover functions/constants/LLM)
+  const [showRefDrawer, setShowRefDrawer] = useState(true);
+  const [docTab, setDocTab] = useState<DocTab>('functions');
+  const [fnCategory, setFnCategory] = useState<DslFunctionCategory | 'all'>('all');
+  const [fnSearch, setFnSearch] = useState('');
 
   // Live validation state
   const [validationIssues, setValidationIssues] = useState<DslValidationIssue[]>([]);
@@ -89,6 +108,7 @@ export const DslStudioPage: React.FC = () => {
   const filterRef = useRef<DslEditorHandle | null>(null);
   const titleRef = useRef<DslEditorHandle | null>(null);
   const descRef = useRef<DslEditorHandle | null>(null);
+  const docsRef = useRef<HTMLElement | null>(null);
   const loadedFeedIdRef = useRef<number | null>(null);
 
   const feedsQuery = useQuery({
@@ -103,9 +123,33 @@ export const DslStudioPage: React.FC = () => {
 
   const feeds = feedsQuery.data?.feeds ?? [];
   const dslRef = refQuery.data;
-  const hasSummaryPreset = (dslRef?.llm?.presets?.length ?? 0) > 0;
+  const llmMeta = dslRef?.llm;
+  const llmPresets = llmMeta?.presets ?? [];
+  const textPresets = llmPresets.filter((p) => p.mode !== 'bool');
+  const boolPresets = llmPresets.filter((p) => p.mode === 'bool');
+  const hasDefaultAbstractPreset = Boolean(
+    llmMeta?.default_abstract_preset &&
+      textPresets.some((p) => p.name === llmMeta.default_abstract_preset),
+  );
+  const hasAnyTextPreset = textPresets.length > 0;
   const usesSummaryFn =
     filterExpr.includes('llm_') || titleExpr.includes('llm_') || descExpr.includes('llm_');
+
+  const functionDocs = useMemo(() => buildFunctionDocs(dslRef?.functions), [dslRef?.functions]);
+
+  const filteredFunctions = useMemo(() => {
+    const q = fnSearch.trim().toLowerCase();
+    return functionDocs.filter((fn) => {
+      if (fnCategory !== 'all' && fn.category !== fnCategory) return false;
+      if (!q) return true;
+      return (
+        fn.name.toLowerCase().includes(q) ||
+        fn.signature.toLowerCase().includes(q) ||
+        fn.desc.toLowerCase().includes(q) ||
+        fn.example.toLowerCase().includes(q)
+      );
+    });
+  }, [functionDocs, fnCategory, fnSearch]);
 
   // Load feed expressions only when switching to a newly selected feed
   useEffect(() => {
@@ -240,23 +284,75 @@ export const DslStudioPage: React.FC = () => {
     },
   });
 
-  const insertIntoActive = (snippet: string) => {
+  const openDocTab = (tab: DocTab) => {
+    setShowRefDrawer(true);
+    setDocTab(tab);
+    window.setTimeout(() => {
+      docsRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    }, 50);
+  };
+
+  const insertIntoField = (
+    field: 'filter_expr' | 'title_expr' | 'description_expr',
+    snippet: string,
+  ) => {
+    if (field !== 'filter_expr') {
+      setShowStyleSection(true);
+    }
+    setActiveField(field);
     const target =
-      activeField === 'filter_expr'
+      field === 'filter_expr'
         ? filterRef.current
-        : activeField === 'title_expr'
+        : field === 'title_expr'
           ? titleRef.current
           : descRef.current;
     if (target) {
       target.insertAtCursor(snippet);
-    } else if (activeField === 'filter_expr') {
-      setFilterExpr((prev) => (prev ? `${prev} ${snippet}` : snippet));
+      return;
     }
+    if (field === 'filter_expr') {
+      setFilterExpr((prev) => (prev ? `${prev} ${snippet}` : snippet));
+    } else if (field === 'title_expr') {
+      setTitleExpr((prev) => (prev ? `${prev} ${snippet}` : snippet));
+    } else {
+      setDescExpr((prev) => (prev ? `${prev} ${snippet}` : snippet));
+    }
+  };
+
+  const insertIntoActive = (snippet: string) => {
+    insertIntoField(activeField, snippet);
   };
 
   const applyFilterPreset = (preset: (typeof CTF_FILTER_PRESETS)[number]) => {
     setFilterExpr(preset.filter_expr);
     say('happy', `已填入「${preset.label}」，点右边「预览效果」验证一下吧~`, 4000);
+  };
+
+  const applyRecipe = (recipe: DslRecipe) => {
+    setFilterExpr(recipe.filter_expr);
+    setTitleExpr(recipe.title_expr);
+    setDescExpr(recipe.description_expr);
+    if (recipe.title_expr.trim() || recipe.description_expr.trim()) {
+      setShowStyleSection(true);
+    }
+    say('happy', `已填入示例「${recipe.title}」，可以点右边「预览效果」试试看~`, 4500);
+  };
+
+  const applyLlmSummaryShortcut = () => {
+    if (!hasAnyTextPreset) {
+      openDocTab('llm');
+      return;
+    }
+    setShowStyleSection(true);
+    setActiveField('description_expr');
+    if (hasDefaultAbstractPreset) {
+      setDescExpr('llm_abstract(try_fetch_article() ?? plain_content)');
+    } else {
+      const firstPreset = textPresets[0];
+      setDescExpr(
+        `llm_abstract_with("${firstPreset.name}", title, try_fetch_article() ?? plain_content)`,
+      );
+    }
   };
 
   const renderIssuePills = (field: 'filter_expr' | 'title_expr' | 'description_expr') => {
@@ -297,7 +393,7 @@ export const DslStudioPage: React.FC = () => {
             <span>过滤规则</span>
           </h1>
           <p className="text-xs sm:text-sm text-latte mt-0.5">
-            不想把生活随笔发到战队群？在这里设置筛选条件，再用自己博客最近的文章预览效果。
+            不想把生活随笔发到战队群？在这里设置筛选条件、自定义标题/简介或 LLM 摘要，并用最近文章实时预览效果。
           </p>
         </div>
 
@@ -324,9 +420,18 @@ export const DslStudioPage: React.FC = () => {
             ))}
           </select>
 
-          <ComicButton variant="secondary" onClick={() => setShowRefDrawer((v) => !v)}>
+          <ComicButton
+            variant="secondary"
+            onClick={() => {
+              if (showRefDrawer) {
+                setShowRefDrawer(false);
+              } else {
+                openDocTab(docTab);
+              }
+            }}
+          >
             <BookOpen className="w-4 h-4" />
-            <span>{showRefDrawer ? '收起参考' : '写法参考'}</span>
+            <span>{showRefDrawer ? '收起文档' : '表达式文档'}</span>
           </ComicButton>
 
           {selectedFeedId && (
@@ -356,6 +461,14 @@ export const DslStudioPage: React.FC = () => {
             {preset.label}
           </button>
         ))}
+        <button
+          type="button"
+          onClick={() => openDocTab('llm')}
+          className="px-3 py-1 rounded-full border-2 border-cocoa bg-matcha-soft/75 hover:bg-matcha-soft text-xs font-semibold text-cocoa transition-colors cursor-pointer inline-flex items-center gap-1"
+        >
+          <Sparkles className="w-3.5 h-3.5 text-[#2C6B44]" />
+          <span>LLM 摘要与智能过滤</span>
+        </button>
       </div>
 
       {/* Main 2-column workspace: rules (left) + live preview (right) */}
@@ -401,7 +514,7 @@ export const DslStudioPage: React.FC = () => {
               </div>
             </div>
             <p className="text-xs text-latte mb-2.5 leading-relaxed">
-              留空表示所有新文章都会发到群里；填好条件后，只有满足条件的文章才会推送，生活日常等会被安静跳过。
+              留空表示所有新文章都会发到群里；填好条件后，只有表达式返回真（true）的文章才会推送，生活日常等会被安静跳过。支持代码自动补全与下方完整表达式文档。
             </p>
             <DslEditor
               value={filterExpr}
@@ -424,7 +537,7 @@ export const DslStudioPage: React.FC = () => {
               <div className="flex items-center gap-2">
                 <SlidersHorizontal className="w-4 h-4 text-latte" />
                 <span className="font-display font-bold text-sm text-cocoa">
-                  进阶：自定义群消息标题与简介（选填）
+                  进阶：自定义群消息标题、简介与 LLM 摘要（选填）
                 </span>
                 {(titleExpr.trim() || descExpr.trim()) && (
                   <StampBadge tone="butter">已自定义</StampBadge>
@@ -472,30 +585,33 @@ export const DslStudioPage: React.FC = () => {
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                    <span className="text-xs font-bold text-cocoa">自定义推送简介</span>
+                    <span className="text-xs font-bold text-cocoa">自定义推送简介 / LLM 摘要</span>
                     <div className="flex flex-wrap gap-1">
                       <button
                         type="button"
-                        onClick={() => setDescExpr('truncate(plain_content, 160)')}
+                        onClick={() =>
+                          setDescExpr(`truncate(plain_content, ${DEFAULT_DESCRIPTION_MAX_CHARS})`)
+                        }
                         className="text-[11px] px-2 py-0.5 rounded-full bg-paper hover:bg-matcha-soft border border-latte-light cursor-pointer"
                       >
-                        + 截取前 160 字
+                        + 截取前 {DEFAULT_DESCRIPTION_MAX_CHARS} 字
                       </button>
-                      {hasSummaryPreset && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDescExpr('llm_abstract(try_fetch_article() ?? plain_content)')
-                          }
-                          className="text-[11px] px-2 py-0.5 rounded-full bg-paper hover:bg-matcha-soft border border-latte-light cursor-pointer"
-                        >
-                          + 自动生成文章摘要
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={applyLlmSummaryShortcut}
+                        className="text-[11px] px-2 py-0.5 rounded-full bg-paper hover:bg-butter-soft border border-latte-light cursor-pointer inline-flex items-center gap-1"
+                      >
+                        <Sparkles className="w-3 h-3 text-[#C48512]" />
+                        <span>
+                          {hasAnyTextPreset ? '+ LLM 自动生成摘要' : 'LLM 摘要用法（未开启）'}
+                        </span>
+                      </button>
                     </div>
                   </div>
-                  <p className="text-[11px] text-latte mb-2">
-                    留空则使用文章自带的简介片段。
+                  <p className="text-[11px] text-latte mb-2 leading-relaxed">
+                    留空则使用文章自带简介（超过 {DEFAULT_DESCRIPTION_MAX_CHARS} 字会自动按字符截断）。也可使用{' '}
+                    <code className="font-mono text-cocoa">truncate(plain_content, 500)</code> 自定义字数，或调用{' '}
+                    <code className="font-mono text-cocoa">llm_abstract(...)</code> 由 LLM 总结文章内容。
                   </p>
                   <DslEditor
                     value={descExpr}
@@ -503,7 +619,7 @@ export const DslStudioPage: React.FC = () => {
                     reference={dslRef}
                     issues={issuesByField.description_expr}
                     editorRef={descRef}
-                    placeholder="留空使用默认简介，例如：truncate(plain_content, 160)"
+                    placeholder={`留空默认取文章简介（最多 ${DEFAULT_DESCRIPTION_MAX_CHARS} 字），例如：truncate(plain_content, ${DEFAULT_DESCRIPTION_MAX_CHARS})`}
                   />
                   {renderIssuePills('description_expr')}
                 </div>
@@ -669,8 +785,8 @@ export const DslStudioPage: React.FC = () => {
                 <PawSwitch
                   checked={fastPreview}
                   onCheckedChange={setFastPreview}
-                  label="快速预览模式"
-                  description="开启后只检查过滤条件与格式，暂不生成完整摘要"
+                  label="快速预览模式（跳过真实 LLM 调用）"
+                  description="开启后只检查条件与格式并返回占位结果，关闭后会真实调用 LLM 生成摘要"
                 />
               </div>
             )}
@@ -730,52 +846,495 @@ export const DslStudioPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Collapsible User-Friendly Reference Sheet */}
+      {/* Comprehensive Tabbed Expression & LLM Documentation */}
       {showRefDrawer && (
-        <section className="comic-card bg-paper p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display font-bold text-lg flex items-center gap-2">
-              <PawPrintIcon className="w-5 h-5 text-adzuki" />
-              <span>过滤写法小抄（点击即可插入输入框）</span>
-            </h2>
-          </div>
+        <section ref={docsRef} className="comic-card bg-paper p-5 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display font-bold text-lg flex items-center gap-2 text-cocoa">
+                <PawPrintIcon className="w-5 h-5 text-adzuki" />
+                <span>表达式文档与 LLM 摘要指南</span>
+              </h2>
+              <p className="text-xs text-latte mt-0.5">
+                点击任意变量、常量或函数示例即可插入当前光标处 · 当前插入目标：
+                <span className="font-bold text-cocoa">{ACTIVE_FIELD_LABELS[activeField]}</span>
+              </p>
+            </div>
 
-          <div className="space-y-2">
-            <div className="text-xs font-bold text-latte">常用文章信息：</div>
-            <div className="flex flex-wrap gap-2">
-              {VARIABLE_DESCRIPTIONS.map((v) => (
+            <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="表达式文档分类">
+              {DOC_TABS.map((tab) => (
                 <button
-                  key={v.token}
+                  key={tab.id}
                   type="button"
-                  onClick={() => insertIntoActive(v.token)}
-                  className="px-3 py-1 rounded-full bg-warm hover:bg-adzuki-soft border border-latte-light text-xs text-cocoa cursor-pointer inline-flex items-center gap-1.5"
+                  role="tab"
+                  aria-selected={docTab === tab.id}
+                  onClick={() => setDocTab(tab.id)}
+                  className={`px-3 py-1.5 rounded-full text-xs border-2 transition-colors cursor-pointer ${
+                    docTab === tab.id
+                      ? 'bg-adzuki-soft border-cocoa font-bold text-cocoa'
+                      : 'bg-warm border-transparent text-latte hover:text-cocoa'
+                  }`}
                 >
-                  <code className="font-mono font-semibold">{v.token}</code>
-                  <span className="text-latte">{v.label}</span>
+                  {tab.label}
                 </button>
               ))}
             </div>
           </div>
 
-          <div className="space-y-2">
-            <div className="text-xs font-bold text-latte">常用条件写法：</div>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-              {COMMON_SNIPPETS.map((item) => (
-                <button
-                  key={item.label}
-                  type="button"
-                  onClick={() => insertIntoActive(item.code)}
-                  className="text-left p-3 rounded-2xl border border-latte-light bg-cream/70 hover:border-cocoa hover:bg-warm transition-colors cursor-pointer"
-                >
-                  <div className="font-bold text-xs text-cocoa">{item.label}</div>
-                  <div className="text-xs text-latte mt-0.5">{item.desc}</div>
-                  <div className="font-mono text-[11px] text-[#2C6B44] mt-1.5 bg-paper px-2 py-0.5 rounded border border-latte-light/60 truncate">
-                    {item.code}
+          {/* Tab 1: Complete Recipes */}
+          {docTab === 'examples' && (
+            <div className="space-y-3">
+              <div className="text-xs text-latte leading-relaxed bg-cream/70 border border-latte-light/80 rounded-2xl p-3">
+                一条订阅规则由 <strong className="text-cocoa">筛选条件</strong>（决定推不推）、
+                <strong className="text-cocoa">推送标题</strong>（选填）和{' '}
+                <strong className="text-cocoa">推送简介 / LLM 摘要</strong>（选填，留空默认取文章简介并在{' '}
+                {DEFAULT_DESCRIPTION_MAX_CHARS} 字以内截断）组成。只有筛选条件为真时才会继续计算标题和简介。
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {DSL_RECIPES.map((recipe) => (
+                  <div
+                    key={recipe.id}
+                    className="rounded-2xl border-2 border-latte-light bg-cream/60 p-4 flex flex-col justify-between gap-3"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-display font-bold text-sm text-cocoa">{recipe.title}</div>
+                        <StampBadge tone={recipe.tone}>{recipe.badge}</StampBadge>
+                      </div>
+                      <p className="text-xs text-latte leading-relaxed">{recipe.desc}</p>
+                      <div className="space-y-1 text-[11px] font-mono bg-paper rounded-xl p-2.5 border border-latte-light/70">
+                        <div>
+                          <span className="text-latte">筛选：</span>
+                          <span className="text-[#2C6B44] break-words">
+                            {recipe.filter_expr || '(留空，全部推送)'}
+                          </span>
+                        </div>
+                        {recipe.title_expr && (
+                          <div>
+                            <span className="text-latte">标题：</span>
+                            <span className="text-[#3B6F9C] break-words">{recipe.title_expr}</span>
+                          </div>
+                        )}
+                        {recipe.description_expr && (
+                          <div>
+                            <span className="text-latte">简介：</span>
+                            <span className="text-[#8A541C] break-words">{recipe.description_expr}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      {recipe.usesLlm && !hasAnyTextPreset && boolPresets.length === 0 ? (
+                        <span className="text-[11px] text-[#7A540E]">需服务器开启 LLM 预设</span>
+                      ) : (
+                        <span className="text-[11px] text-latte">一键填入左侧三个输入框</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => applyRecipe(recipe)}
+                        className="px-3 py-1 rounded-full border-2 border-cocoa bg-butter-soft hover:bg-butter text-xs font-bold text-cocoa cursor-pointer"
+                      >
+                        填入此示例
+                      </button>
+                    </div>
                   </div>
-                </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Tab 2: Variables & Constants */}
+          {docTab === 'vars' && (
+            <div className="space-y-4">
+              {/* Constants / Literals */}
+              <div className="space-y-2">
+                <div className="text-xs font-bold text-cocoa flex items-center gap-1.5">
+                  <Code2 className="w-3.5 h-3.5 text-adzuki" />
+                  <span>常量与字面量</span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2">
+                  {DSL_CONSTANTS.map((c) => (
+                    <button
+                      key={c.token}
+                      type="button"
+                      onClick={() => insertIntoActive(c.insert)}
+                      className="text-left p-2.5 rounded-2xl border border-latte-light bg-cream/60 hover:border-cocoa hover:bg-warm transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <code className="font-mono font-bold text-xs text-[#BA5157]">{c.token}</code>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-paper border border-latte-light text-latte">
+                          {c.type}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-latte mt-1 leading-relaxed">{c.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Shortcut variables */}
+              <div className="space-y-2">
+                <div className="text-xs font-bold text-cocoa">文章快捷变量（最常用，直接写名字即可）</div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2">
+                  {DSL_SHORTCUT_VARS.map((v) => (
+                    <button
+                      key={v.token}
+                      type="button"
+                      onClick={() => insertIntoActive(v.token)}
+                      className="text-left p-2.5 rounded-2xl border border-latte-light bg-cream/60 hover:border-cocoa hover:bg-warm transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <code className="font-mono font-bold text-xs text-[#8A541C]">{v.token}</code>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-paper border border-latte-light text-latte">
+                          {v.type}
+                        </span>
+                      </div>
+                      <div className="text-xs font-semibold text-cocoa mt-1">{v.label}</div>
+                      <div className="text-[11px] text-latte mt-0.5 leading-relaxed">{v.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* article.* fields */}
+              <div className="space-y-2">
+                <div className="text-xs font-bold text-cocoa">完整文章字段（article.*）</div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {DSL_ARTICLE_VARS.map((v) => (
+                    <button
+                      key={v.token}
+                      type="button"
+                      onClick={() => insertIntoActive(v.token)}
+                      className="text-left px-3 py-2 rounded-xl border border-latte-light bg-cream/50 hover:border-cocoa hover:bg-warm transition-colors cursor-pointer flex items-start justify-between gap-2"
+                    >
+                      <div>
+                        <code className="font-mono font-semibold text-xs text-[#5A4033]">{v.token}</code>
+                        <div className="text-[11px] text-latte mt-0.5">
+                          <span className="text-cocoa font-medium">{v.label}</span>：{v.desc}
+                        </div>
+                      </div>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-paper border border-latte-light text-latte shrink-0">
+                        {v.type}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* feed.* fields */}
+              <div className="space-y-2">
+                <div className="text-xs font-bold text-cocoa">订阅源字段（feed.*）</div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2">
+                  {DSL_FEED_VARS.map((v) => (
+                    <button
+                      key={v.token}
+                      type="button"
+                      onClick={() => insertIntoActive(v.token)}
+                      className="text-left p-2.5 rounded-2xl border border-latte-light bg-cream/50 hover:border-cocoa hover:bg-warm transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <code className="font-mono font-bold text-xs text-[#5A4033]">{v.token}</code>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-paper border border-latte-light text-latte">
+                          {v.type}
+                        </span>
+                      </div>
+                      <div className="text-xs font-semibold text-cocoa mt-1">{v.label}</div>
+                      <div className="text-[11px] text-latte mt-0.5">{v.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Tab 3: Operators & Syntax */}
+          {docTab === 'syntax' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {DSL_OPERATOR_GROUPS.map((group) => (
+                <div
+                  key={group.title}
+                  className="rounded-2xl border border-latte-light bg-cream/50 p-3.5 space-y-2.5"
+                >
+                  <div className="font-display font-bold text-sm text-cocoa">{group.title}</div>
+                  <div className="space-y-2">
+                    {group.items.map((item) => (
+                      <div
+                        key={item.op}
+                        className="rounded-xl bg-paper border border-latte-light/70 p-2.5 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <code className="font-mono font-bold text-xs text-[#BA5157]">
+                            {item.op}
+                          </code>
+                          {item.insert && (
+                            <button
+                              type="button"
+                              onClick={() => insertIntoActive(item.insert!)}
+                              className="text-[10px] px-2 py-0.5 rounded-full bg-warm hover:bg-adzuki-soft border border-latte-light text-cocoa cursor-pointer"
+                            >
+                              插入符号
+                            </button>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-latte leading-relaxed">{item.desc}</p>
+                        <button
+                          type="button"
+                          onClick={() => insertIntoActive(item.example)}
+                          title="点击插入此示例"
+                          className="w-full text-left font-mono text-[11px] text-[#2C6B44] bg-cream/70 hover:bg-matcha-soft/60 px-2 py-1 rounded border border-latte-light/60 break-words cursor-pointer transition-colors"
+                        >
+                          {item.example}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               ))}
             </div>
-          </div>
+          )}
+
+          {/* Tab 4: All Built-in Functions */}
+          {docTab === 'functions' && (
+            <div className="space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex flex-wrap gap-1.5">
+                  {(['all', 'match', 'transform', 'fetch', 'llm'] as const).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setFnCategory(cat)}
+                      className={`px-2.5 py-1 rounded-full text-xs border cursor-pointer transition-colors ${
+                        fnCategory === cat
+                          ? 'bg-butter border-cocoa font-bold text-cocoa'
+                          : 'bg-warm border-latte-light text-latte hover:text-cocoa'
+                      }`}
+                    >
+                      {FUNCTION_CATEGORY_LABELS[cat]}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative w-full sm:w-56">
+                  <Search className="w-3.5 h-3.5 text-latte absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={fnSearch}
+                    onChange={(e) => setFnSearch(e.target.value)}
+                    placeholder="搜索函数名或用途…"
+                    aria-label="搜索内置函数"
+                    className="comic-input w-full pl-8 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {filteredFunctions.map((fn) => (
+                  <div
+                    key={fn.name}
+                    className="rounded-2xl border border-latte-light bg-cream/60 p-3 flex flex-col justify-between gap-2"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-start justify-between gap-1.5">
+                        <code className="font-mono font-bold text-xs text-[#2F6E49] break-words">
+                          {fn.signature}
+                        </code>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-paper border border-latte-light text-latte shrink-0">
+                          {FUNCTION_CATEGORY_LABELS[fn.category]}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-latte leading-relaxed">{fn.desc}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => insertIntoActive(fn.example)}
+                      title={`点击插入到「${ACTIVE_FIELD_LABELS[activeField]}」`}
+                      className="text-left font-mono text-[11px] text-[#2C6B44] bg-paper hover:bg-matcha-soft/60 px-2 py-1 rounded border border-latte-light/70 break-words cursor-pointer transition-colors"
+                    >
+                      {fn.example}
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {filteredFunctions.length === 0 && (
+                <div className="text-center text-xs text-latte py-6">
+                  没有匹配「{fnSearch}」的函数，换个关键词试试吧~
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Tab 5: LLM Summarization & Smart Filtering Guide */}
+          {docTab === 'llm' && (
+            <div className="space-y-4">
+              {/* Live server LLM status */}
+              {llmPresets.length > 0 ? (
+                <div className="rounded-2xl border-2 border-cocoa bg-matcha-soft/50 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-display font-bold text-sm text-cocoa flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 text-[#2C6B44]" />
+                      <span>当前服务器已开启 LLM 能力（共 {llmPresets.length} 个预设）</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-cocoa">
+                      {llmMeta?.default_abstract_preset && (
+                        <StampBadge tone="adzuki">
+                          默认摘要：{llmMeta.default_abstract_preset}
+                        </StampBadge>
+                      )}
+                      {llmMeta && (
+                        <span className="px-2 py-0.5 rounded-full bg-paper border border-latte-light">
+                          限额：单篇 {llmMeta.max_calls_per_article} 次 / 每小时{' '}
+                          {llmMeta.max_calls_per_user_per_hour} 次
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {llmPresets.map((preset) => {
+                      const isBool = preset.mode === 'bool';
+                      const snippet = isBool
+                        ? `llm_match("${preset.name}", title, summary)`
+                        : preset.is_default_abstract
+                          ? 'llm_abstract(try_fetch_article() ?? plain_content)'
+                          : `llm_abstract_with("${preset.name}", title, try_fetch_article() ?? plain_content)`;
+                      return (
+                        <div
+                          key={preset.name}
+                          className="rounded-xl bg-paper border border-latte-light p-3 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <code className="font-mono font-bold text-xs text-cocoa">
+                              {preset.name}
+                            </code>
+                            <StampBadge tone={preset.is_default_abstract ? 'adzuki' : isBool ? 'butter' : 'matcha'}>
+                              {preset.is_default_abstract
+                                ? '默认摘要'
+                                : isBool
+                                  ? '布尔过滤'
+                                  : '文本摘要'}
+                            </StampBadge>
+                          </div>
+                          {preset.description && (
+                            <p className="text-[11px] text-latte leading-relaxed">
+                              {preset.description}
+                            </p>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              insertIntoField(isBool ? 'filter_expr' : 'description_expr', snippet)
+                            }
+                            className="w-full text-left font-mono text-[11px] text-[#2C6B44] bg-cream/70 hover:bg-matcha-soft/60 px-2 py-1 rounded border border-latte-light/70 break-words cursor-pointer"
+                          >
+                            {snippet}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-2xl border-2 border-[#DDA83B] bg-butter-soft/70 p-4 space-y-1.5">
+                  <div className="font-display font-bold text-sm text-[#7A540E] flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>当前服务器暂未配置 LLM 预设</span>
+                  </div>
+                  <p className="text-xs text-[#7A540E]/90 leading-relaxed">
+                    目前服务器尚未配置任何 LLM 预设，因此暂时无法执行{' '}
+                    <code className="font-mono">llm_abstract</code> /{' '}
+                    <code className="font-mono">llm_match</code>（此时简介会自动取文章摘要并截断在{' '}
+                    {DEFAULT_DESCRIPTION_MAX_CHARS} 字以内）。管理员可在「战队管理 → LLM 摘要与过滤服务配置」中直接添加服务节点与预设并热生效，此处会自动列出可用预设并可直接使用下方写法。
+                  </p>
+                </div>
+              )}
+
+              {/* LLM functions & best practices */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="rounded-2xl border border-latte-light bg-cream/60 p-3.5 space-y-2">
+                  <div className="font-display font-bold text-sm text-cocoa">
+                    1. 自动生成文章摘要（最常用）
+                  </div>
+                  <p className="text-xs text-latte leading-relaxed">
+                    在「进阶 → 自定义推送简介」中使用{' '}
+                    <code className="font-mono text-cocoa">llm_abstract(...)</code> 调用默认摘要预设。如果博客 RSS 只放了很短的片段，强烈推荐先用{' '}
+                    <code className="font-mono text-cocoa">try_fetch_article()</code> 抓正文，失败时自动回退到{' '}
+                    <code className="font-mono text-cocoa">plain_content</code>：
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      insertIntoField(
+                        'description_expr',
+                        'llm_abstract(try_fetch_article() ?? plain_content)',
+                      )
+                    }
+                    className="w-full text-left font-mono text-[11px] text-[#2C6B44] bg-paper hover:bg-matcha-soft/60 px-2.5 py-1.5 rounded-xl border border-latte-light break-words cursor-pointer"
+                  >
+                    llm_abstract(try_fetch_article() ?? plain_content)
+                  </button>
+                </div>
+
+                <div className="rounded-2xl border border-latte-light bg-cream/60 p-3.5 space-y-2">
+                  <div className="font-display font-bold text-sm text-cocoa">
+                    2. 指定命名摘要预设
+                  </div>
+                  <p className="text-xs text-latte leading-relaxed">
+                    当管理员配置了多种风格（如中文三句话摘要、技术要点提取）时，用{' '}
+                    <code className="font-mono text-cocoa">llm_abstract_with(preset, ...text)</code>{' '}
+                    指定预设名，并可同时传入标题与正文作为上下文：
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      insertIntoField(
+                        'description_expr',
+                        'llm_abstract_with("zh_brief", title, try_fetch_article() ?? plain_content)',
+                      )
+                    }
+                    className="w-full text-left font-mono text-[11px] text-[#2C6B44] bg-paper hover:bg-matcha-soft/60 px-2.5 py-1.5 rounded-xl border border-latte-light break-words cursor-pointer"
+                  >
+                    llm_abstract_with("zh_brief", title, try_fetch_article() ?? plain_content)
+                  </button>
+                </div>
+
+                <div className="rounded-2xl border border-latte-light bg-cream/60 p-3.5 space-y-2">
+                  <div className="font-display font-bold text-sm text-cocoa">
+                    3. 用 LLM 做语义过滤（注意短路省额度）
+                  </div>
+                  <p className="text-xs text-latte leading-relaxed">
+                    在「筛选条件」中用 <code className="font-mono text-cocoa">llm_match(preset, ...text)</code>{' '}
+                    让模型返回 true/false。请务必把标签/关键词等便宜条件放在{' '}
+                    <code className="font-mono text-cocoa">and</code> 前面，避免每篇文章都消耗 LLM 次数：
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      insertIntoField(
+                        'filter_expr',
+                        'not has_tag("生活") and llm_match("is_release", title, summary)',
+                      )
+                    }
+                    className="w-full text-left font-mono text-[11px] text-[#2C6B44] bg-paper hover:bg-matcha-soft/60 px-2.5 py-1.5 rounded-xl border border-latte-light break-words cursor-pointer"
+                  >
+                    not has_tag("生活") and llm_match("is_release", title, summary)
+                  </button>
+                </div>
+              </div>
+
+              <div className="text-xs text-latte bg-cream/50 border border-latte-light/80 rounded-2xl p-3 space-y-1 leading-relaxed">
+                <div className="font-bold text-cocoa">提示与防坑指南：</div>
+                <div>
+                  • <strong>短路与缓存：</strong>只有「筛选条件」通过的文章才会执行「推送简介」里的 LLM 摘要；同篇文章内多次调用相同参数的{' '}
+                  <code className="font-mono">llm_*()</code> 或 <code className="font-mono">try_fetch_article()</code> 会自动命中缓存，不会重复计费。
+                </div>
+                <div>
+                  • <strong>预览调试：</strong>规则里包含 <code className="font-mono">llm_*</code> 时，右侧「效果预览」会自动出现「快速预览模式」开关；开启时跳过真实模型调用快速校验语法，关闭后可预览真实摘要效果。
+                </div>
+              </div>
+            </div>
+          )}
         </section>
       )}
     </div>

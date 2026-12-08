@@ -16,6 +16,13 @@ namespace rsscat::article {
 /// Truncates UTF-8 string cleanly at a valid UTF-8 codepoint boundary <= max_bytes.
 [[nodiscard]] std::string truncate_utf8(std::string_view s, std::size_t max_bytes);
 
+/// Truncates UTF-8 string cleanly to at most max_chars Unicode codepoints.
+[[nodiscard]] std::string truncate_utf8_chars(std::string_view s, std::size_t max_chars);
+
+/// Truncates UTF-8 string to at most max_chars Unicode codepoints, appending "..."
+/// (counted within max_chars when max_chars > 3) if truncation occurred.
+[[nodiscard]] std::string truncate_utf8_chars_ellipsis(std::string_view s, std::size_t max_chars);
+
 /// Strips HTML tags/scripts/styles, decodes HTML entities, and normalizes whitespace.
 [[nodiscard]] std::string strip_html_to_text(std::string_view html);
 

@@ -158,9 +158,9 @@ const std::vector<FunctionSpec>& builtin_specs() {
       {"replace", 3, 3, "replace(text, old, new)",
        "Replaces all occurrences of old with new.",
        "replace(title, \"[Draft] \", \"\")"},
-      {"truncate", 2, 2, "truncate(text, max_bytes)",
-       "UTF-8 safe truncation with '...' suffix if truncated.",
-       "truncate(plain_content, 280)"},
+      {"truncate", 2, 2, "truncate(text, max_chars)",
+       "UTF-8 character-safe truncation with '...' suffix if text exceeds max_chars.",
+       "truncate(plain_content, 500)"},
       {"len", 1, 1, "len(text_or_list)",
        "Returns length of a string or list.",
        "len(plain_content) > 200"},
@@ -503,10 +503,9 @@ struct EvalState {
         co_return make_error(ErrorCode::DslRuntimeError, "truncate expects (string, number)");
       }
       const std::string s = args[0].to_string();
-      const auto max_b = static_cast<std::size_t>(std::max<std::int64_t>(0, static_cast<std::int64_t>(args[1].as_number())));
-      if (s.size() <= max_b) co_return Value(s);
-      if (max_b <= 3) co_return Value(article::truncate_utf8(s, max_b));
-      co_return Value(article::truncate_utf8(s, max_b - 3) + "...");
+      const auto max_chars = static_cast<std::size_t>(
+          std::max<std::int64_t>(0, static_cast<std::int64_t>(args[1].as_number())));
+      co_return Value(article::truncate_utf8_chars_ellipsis(s, max_chars));
     }
     if (name == "len") {
       if (args.size() != 1) co_return make_error(ErrorCode::DslRuntimeError, "len expects 1 arg");
@@ -953,10 +952,12 @@ asio::awaitable<Result<EvalResult>> DslEngine::evaluate(const RuleSet& rules,
     out.title = tv->to_string();
   }
 
-  // 3. Evaluate description_expr (blank -> article.summary)
+  // 3. Evaluate description_expr (blank -> article.summary truncated to 500 chars)
+  constexpr std::size_t kDefaultDescriptionMaxChars = 500;
   const std::string dsrc = trim_str(rules.description_expr);
   if (dsrc.empty()) {
-    out.description = !input.summary.empty() ? input.summary : input.plain_content;
+    const std::string& raw = !input.summary.empty() ? input.summary : input.plain_content;
+    out.description = article::truncate_utf8_chars_ellipsis(raw, kDefaultDescriptionMaxChars);
   } else {
     auto dast = parse_expression(dsrc);
     if (!dast) co_return std::unexpected(dast.error());
@@ -984,9 +985,11 @@ nlohmann::json DslEngine::reference_json() const {
 
   nlohmann::json ref = {
       {"syntax", {
+          {"constants", nlohmann::json::array({"true", "false", "null"})},
           {"operators", nlohmann::json::array({"and / &&", "or / ||", "not / !", "==", "!=", "<", "<=", ">", ">=", "in", "not in", "?? (fallback if empty/null)", "cond ? a : b", "+", "-", "*", "/", "%"})},
           {"template_strings", "Use backticks with ${expr}, e.g. `[${feed.title}] ${title}`"},
           {"method_syntax", "Any function can be called as fn(x, ...) or x.fn(...)"},
+          {"comments", "Single-line comments starting with // or #"},
           {"short_circuit", "title_expr and description_expr only run when filter_expr returns true; fetch_article() and llm_*() are memoized per article"},
       }},
       {"variables", {

@@ -9,6 +9,8 @@ import { FloatingMascot } from '@/mascot/FloatingMascot';
 import { AuthProvider } from '@/auth/AuthContext';
 import { LoginPage } from '@/pages/LoginPage';
 import { FeedsPage } from '@/pages/FeedsPage';
+import { DslStudioPage } from '@/pages/DslStudioPage';
+import { AdminPage } from '@/pages/AdminPage';
 
 function renderWithProviders(ui: React.ReactNode, initialEntries = ['/']) {
   const qc = new QueryClient({
@@ -179,5 +181,313 @@ describe('Xiaodouni CTF Blog Bot UI', () => {
     await user.type(input, 'https://alice.ctf.blog');
     await user.click(screen.getByRole('button', { name: /自动识别博客/ }));
     expect(await screen.findByText('Alice CTF Writeups')).toBeInTheDocument();
+  });
+
+  it('renders comprehensive DSL docs (functions, constants, operators, LLM summary) and 500-char truncate default', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/mascot/manifest.json')) return new Response('', { status: 404 });
+      if (url.includes('/api/v1/feeds')) {
+        return new Response(JSON.stringify({ feeds: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/dsl/reference')) {
+        return new Response(
+          JSON.stringify({
+            syntax: {
+              constants: ['true', 'false', 'null'],
+              operators: ['and / &&', 'or / ||', 'not / !', '??'],
+              template_strings: 'Use backticks',
+              method_syntax: 'x.fn()',
+              short_circuit: 'short circuit',
+            },
+            variables: {
+              shortcuts: ['title', 'link', 'summary', 'content', 'plain_content', 'author', 'authors', 'tags'],
+              article: ['article.id', 'article.word_count'],
+              feed: ['feed.title', 'feed.url'],
+            },
+            functions: [
+              {
+                name: 'truncate',
+                signature: 'truncate(text, max_chars)',
+                description: 'UTF-8 character-safe truncation',
+                example: 'truncate(plain_content, 500)',
+              },
+              {
+                name: 'llm_abstract',
+                signature: 'llm_abstract(...text)',
+                description: 'Summarize using default preset',
+                example: 'llm_abstract(title, plain_content)',
+              },
+              {
+                name: 'llm_match',
+                signature: 'llm_match(preset, ...text)',
+                description: 'Boolean classifier preset',
+                example: 'llm_match("is_release", title, summary)',
+              },
+            ],
+            examples: [],
+            llm: {
+              default_abstract_preset: 'zh_brief',
+              max_calls_per_article: 3,
+              max_calls_per_user_per_hour: 120,
+              presets: [
+                {
+                  name: 'zh_brief',
+                  mode: 'text',
+                  description: '三句话中文摘要',
+                  is_default_abstract: true,
+                  max_input_chars: 16000,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/dsl/validate')) {
+        return new Response(JSON.stringify({ valid: true, issues: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<DslStudioPage />, ['/dsl']);
+
+    // Docs panel is open by default showing built-in functions with 500-char truncate
+    expect(await screen.findByText('表达式文档与 LLM 摘要指南')).toBeInTheDocument();
+    expect(await screen.findByText('truncate(text, max_chars)')).toBeInTheDocument();
+    expect(screen.getByText('truncate(plain_content, 500)')).toBeInTheDocument();
+    expect(screen.getByText('llm_abstract(...text)')).toBeInTheDocument();
+
+    // Switch to Variables & Constants tab
+    await user.click(screen.getByRole('tab', { name: '变量与常量' }));
+    expect(screen.getByText('常量与字面量')).toBeInTheDocument();
+    expect(screen.getByText('true')).toBeInTheDocument();
+    expect(screen.getByText('false')).toBeInTheDocument();
+    expect(screen.getByText('null')).toBeInTheDocument();
+    expect(screen.getByText('article.word_count')).toBeInTheDocument();
+    expect(screen.getByText('feed.language')).toBeInTheDocument();
+
+    // Switch to LLM Summary & Filtering tab and verify live server preset appears
+    await user.click(screen.getByRole('tab', { name: 'LLM 摘要与过滤' }));
+    expect(screen.getByText(/当前服务器已开启 LLM 能力/)).toBeInTheDocument();
+    expect(screen.getByText('zh_brief')).toBeInTheDocument();
+    expect(screen.getByText('三句话中文摘要')).toBeInTheDocument();
+
+    // Expand advanced styling section and verify 500-char default & LLM summary shortcut
+    await user.click(screen.getByRole('button', { name: /进阶：自定义群消息标题/ }));
+    expect(screen.getByRole('button', { name: /\+ 截取前 500 字/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /\+ LLM 自动生成摘要/ })).toBeInTheDocument();
+  });
+
+  it('shows unconfigured LLM hint when default_abstract_preset is default but presets list is empty', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/mascot/manifest.json')) return new Response('', { status: 404 });
+      if (url.includes('/api/v1/feeds')) {
+        return new Response(JSON.stringify({ feeds: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/dsl/reference')) {
+        return new Response(
+          JSON.stringify({
+            syntax: { operators: [], template_strings: '', method_syntax: '', short_circuit: '' },
+            variables: { shortcuts: [], article: [], feed: [] },
+            functions: [],
+            examples: [],
+            llm: {
+              default_abstract_preset: 'default',
+              max_calls_per_article: 3,
+              max_calls_per_user_per_hour: 120,
+              presets: [],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<DslStudioPage />, ['/dsl']);
+
+    await user.click(await screen.findByRole('button', { name: /进阶：自定义群消息标题/ }));
+    expect(await screen.findByRole('button', { name: /LLM 摘要用法（未开启）/ })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /LLM 摘要用法（未开启）/ }));
+    expect(await screen.findByText('当前服务器暂未配置 LLM 预设')).toBeInTheDocument();
+    expect(screen.getByText(/战队管理 → LLM 摘要与过滤服务配置/)).toBeInTheDocument();
+  });
+
+  it('edits, saves, and tests LLM providers & presets directly in AdminPage', async () => {
+    let savedPayload: Record<string, unknown> | null = null;
+    let currentLlm = {
+      source: 'default',
+      default_abstract_preset: '',
+      max_concurrent_requests: 8,
+      max_calls_per_article: 3,
+      max_calls_per_user_per_hour: 120,
+      providers: [] as Record<string, unknown>[],
+      presets: [] as Record<string, unknown>[],
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url.includes('/mascot/manifest.json')) return new Response('', { status: 404 });
+      if (url.includes('/api/v1/me')) {
+        return new Response(
+          JSON.stringify({
+            user: {
+              id: 1,
+              issuer: 'https://sso.example.com',
+              subject: 'admin',
+              email: 'admin@ctf.test',
+              display_name: 'Captain',
+              avatar_url: '',
+              role: 'admin',
+              is_active: true,
+              created_at: 1700000000,
+              last_login_at: 1700000000,
+            },
+            csrf_token: 'admin-csrf',
+            limits: {
+              min_poll_interval_seconds: 60,
+              max_poll_interval_seconds: 86400,
+              default_poll_interval_seconds: 900,
+              max_feeds_per_user: 50,
+              max_webhooks_per_user: 10,
+              max_llm_calls_per_article: 3,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/admin/stats')) {
+        return new Response(
+          JSON.stringify({
+            total_users: 2,
+            active_users: 2,
+            total_feeds: 1,
+            enabled_feeds: 1,
+            failing_feeds: 0,
+            total_webhooks: 1,
+            pending_deliveries: 0,
+            failed_deliveries_24h: 0,
+            succeeded_deliveries_24h: 3,
+            llm_calls_24h: 0,
+            llm_errors_24h: 0,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/admin/users')) {
+        return new Response(JSON.stringify({ users: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/admin/audit-logs')) {
+        return new Response(JSON.stringify({ audit_logs: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/admin/llm/test') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            preset: 'default',
+            mode: 'text',
+            output: '测试摘要输出：Rust 1.90 增量编译提速 22%。',
+            latency_ms: 142,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/admin/llm') && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        savedPayload = body;
+        const providers = (body.providers as Record<string, unknown>[]).map((p) => ({
+          name: p.name,
+          protocol: p.protocol,
+          base_url: p.base_url,
+          has_api_key: Boolean(p.api_key),
+          timeout_ms: p.timeout_ms,
+          max_retries: p.max_retries,
+          chat_prefer_max_completion_tokens: p.chat_prefer_max_completion_tokens,
+          openrouter_extensions: p.openrouter_extensions,
+          extra_headers: p.extra_headers,
+        }));
+        const presets = (body.presets as Record<string, unknown>[]).map((pr) => ({
+          ...pr,
+          is_default_abstract: pr.name === body.default_abstract_preset,
+        }));
+        currentLlm = {
+          source: 'database',
+          default_abstract_preset: String(body.default_abstract_preset ?? ''),
+          max_concurrent_requests: Number(body.max_concurrent_requests ?? 8),
+          max_calls_per_article: Number(body.max_calls_per_article ?? 3),
+          max_calls_per_user_per_hour: Number(body.max_calls_per_user_per_hour ?? 120),
+          providers,
+          presets,
+        };
+        return new Response(JSON.stringify({ saved: true, llm: currentLlm }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/admin/llm') && method === 'GET') {
+        return new Response(JSON.stringify(currentLlm), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<AdminPage />, ['/admin']);
+
+    // Empty state offers starter template button
+    const templateBtn = await screen.findByRole('button', { name: /一键填入常用模板/ });
+    await user.click(templateBtn);
+
+    // Fill API key in the expanded starter provider
+    const keyInput = await screen.findByPlaceholderText(/请输入 API Key/);
+    await user.type(keyInput, 'sk-ui-test-key');
+
+    // Save config
+    await user.click(screen.getByRole('button', { name: /保存并生效/ }));
+
+    expect(await screen.findByText('数据库持久化 · 热生效')).toBeInTheDocument();
+    expect(savedPayload).not.toBeNull();
+    const captured = savedPayload as unknown as { providers: { api_key: string }[] };
+    expect(captured.providers[0].api_key).toBe('sk-ui-test-key');
+    expect(screen.getByText('密钥已加密保存')).toBeInTheDocument();
+
+    // Open inline live test panel on the saved default preset and run a test
+    const testBtns = screen.getAllByRole('button', { name: /^测试$/ });
+    await user.click(testBtns[0]);
+    await user.click(screen.getByRole('button', { name: /发送测试请求/ }));
+    expect(await screen.findByText(/测试摘要输出：Rust 1.90/)).toBeInTheDocument();
+    expect(screen.getByText(/调用成功 · 142ms/)).toBeInTheDocument();
   });
 });

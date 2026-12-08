@@ -98,9 +98,38 @@ int main(int argc, char** argv) {
 
   boost::asio::io_context io(static_cast<int>(cfg.server.worker_threads));
 
+  rsscat::config::LlmConfig initial_llm = cfg.llm;
+  std::string initial_llm_source =
+      (!cfg.llm.providers.empty() || !cfg.llm.presets.empty()) ? "config" : "default";
+  if (initial_llm.presets.empty()) {
+    initial_llm.default_abstract_preset.clear();
+  }
+  {
+    auto stored_llm = database->sync([](rsscat::db::Repository& repo) {
+      return repo.get_app_setting(rsscat::llm_svc::kDbSettingsKey);
+    });
+    if (!stored_llm) {
+      spdlog::warn("Failed to read stored LLM config from SQLite: {}", stored_llm.error().message);
+    } else if (stored_llm->has_value()) {
+      auto parsed = rsscat::llm_svc::deserialize_llm_config_from_db(
+          **stored_llm, cfg.security.session_secret);
+      if (!parsed) {
+        spdlog::error(
+            "Stored SQLite LLM config is invalid ({}); falling back to config file",
+            parsed.error().message);
+      } else {
+        initial_llm = std::move(*parsed);
+        initial_llm_source = "database";
+        spdlog::info("Loaded LLM configuration from SQLite (providers={}, presets={})",
+                     initial_llm.providers.size(), initial_llm.presets.size());
+      }
+    }
+  }
+
   auto http_client = std::make_shared<rsscat::http::HttpClient>();
   auto oauth_service = std::make_shared<rsscat::auth::OAuthService>(cfg, database, http_client);
-  auto llm_service = std::make_shared<rsscat::llm_svc::LlmService>(cfg.llm, database);
+  auto llm_service = std::make_shared<rsscat::llm_svc::LlmService>(
+      std::move(initial_llm), database, nullptr, initial_llm_source);
   auto article_fetcher = std::make_shared<rsscat::article::ArticleFetcher>(
       http_client, cfg.security.parsed_feed_allow_cidrs);
   auto dsl_engine = std::make_shared<rsscat::dsl::DslEngine>(llm_service, article_fetcher);
@@ -147,14 +176,27 @@ int main(int argc, char** argv) {
   arm_sighup = [&]() {
     sighup_set.async_wait([&](const boost::system::error_code& ec, int) {
       if (ec) return;
-      spdlog::info("Received SIGHUP; reloading LLM configuration from '{}'", config_path);
-      auto next = rsscat::config::load_llm_config_file(config_path);
+      spdlog::info("Received SIGHUP; reloading LLM configuration");
+      auto stored = database->sync([](rsscat::db::Repository& repo) {
+        return repo.get_app_setting(rsscat::llm_svc::kDbSettingsKey);
+      });
+      rsscat::Result<rsscat::config::LlmConfig> next =
+          rsscat::make_error(rsscat::ErrorCode::ConfigError, "uninitialized");
+      std::string next_source = "config";
+      if (stored && stored->has_value()) {
+        next = rsscat::llm_svc::deserialize_llm_config_from_db(
+            **stored, cfg.security.session_secret);
+        next_source = "database";
+      } else {
+        next = rsscat::config::load_llm_config_file(config_path);
+      }
       if (!next) {
         spdlog::error("SIGHUP LLM reload failed: {}", next.error().message);
-      } else if (auto rr = llm_service->reload(std::move(*next)); !rr) {
+      } else if (auto rr = llm_service->reload(std::move(*next), next_source); !rr) {
         spdlog::error("SIGHUP LLM reload validation failed: {}", rr.error().message);
       } else {
-        spdlog::info("SIGHUP LLM reload succeeded (presets={})", llm_service->list_presets().size());
+        spdlog::info("SIGHUP LLM reload succeeded (source={}, presets={})", next_source,
+                     llm_service->list_presets().size());
       }
       arm_sighup();
     });

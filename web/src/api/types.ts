@@ -212,25 +212,35 @@ export interface DslExampleSpec {
   description_expr: string;
 }
 
+export type LlmProtocol = 'openai_chat' | 'openai_responses' | 'anthropic' | 'gemini';
+export type LlmPresetMode = 'text' | 'bool';
+export type LlmConfigSource = 'database' | 'config' | 'default';
+
 export interface LlmPresetMetadata {
   name: string;
-  mode: string;
+  mode: LlmPresetMode | string;
   description: string;
   is_default_abstract: boolean;
   max_input_chars: number;
   provider?: string;
   model?: string;
+  system_prompt?: string;
+  user_prompt_template?: string;
   max_tokens?: number;
-  temperature?: number;
+  temperature?: number | null;
+  reasoning_effort?: string;
 }
 
 export interface LlmProviderMetadata {
   name: string;
-  protocol: string;
+  protocol: LlmProtocol | string;
   base_url: string;
   has_api_key: boolean;
   timeout_ms: number;
   max_retries: number;
+  chat_prefer_max_completion_tokens?: boolean;
+  openrouter_extensions?: boolean;
+  extra_headers?: Record<string, string>;
 }
 
 export interface LlmMetadata {
@@ -238,15 +248,66 @@ export interface LlmMetadata {
   max_calls_per_article: number;
   max_calls_per_user_per_hour: number;
   max_concurrent_requests?: number;
+  source?: LlmConfigSource | string;
   presets: LlmPresetMetadata[];
   providers?: LlmProviderMetadata[];
 }
 
+export interface LlmProviderUpdateInput {
+  name: string;
+  previous_name?: string;
+  protocol: LlmProtocol;
+  base_url: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  timeout_ms: number;
+  max_retries: number;
+  chat_prefer_max_completion_tokens: boolean;
+  openrouter_extensions: boolean;
+  extra_headers: Record<string, string>;
+}
+
+export interface LlmPresetUpdateInput {
+  name: string;
+  provider: string;
+  model: string;
+  mode: LlmPresetMode;
+  description: string;
+  system_prompt: string;
+  user_prompt_template: string;
+  max_tokens: number;
+  temperature: number | null;
+  reasoning_effort: string;
+  max_input_chars: number;
+}
+
+export interface LlmConfigUpdateInput {
+  default_abstract_preset: string;
+  max_concurrent_requests: number;
+  max_calls_per_user_per_hour: number;
+  max_calls_per_article: number;
+  providers: LlmProviderUpdateInput[];
+  presets: LlmPresetUpdateInput[];
+}
+
+export interface LlmPresetTestResult {
+  ok: boolean;
+  preset: string;
+  mode?: string;
+  output?: string;
+  bool_result?: boolean;
+  latency_ms?: number;
+  code?: string;
+  error?: string;
+}
+
 export interface DslReference {
   syntax: {
+    constants?: string[];
     operators: string[];
     template_strings: string;
     method_syntax: string;
+    comments?: string;
     short_circuit: string;
   };
   variables: {

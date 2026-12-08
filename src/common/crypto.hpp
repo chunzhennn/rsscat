@@ -27,4 +27,13 @@ namespace rsscat::crypto {
 
 [[nodiscard]] bool constant_time_equals(std::string_view a, std::string_view b) noexcept;
 
+/// Encrypts plaintext using AES-256-GCM with a key derived from key_material.
+/// Empty plaintext returns an empty string. Encoded format: "enc:v1:<base64url(iv||ct||tag)>".
+[[nodiscard]] Result<std::string> encrypt_aes256_gcm(std::string_view key_material,
+                                                     std::string_view plaintext);
+
+/// Decrypts a string produced by encrypt_aes256_gcm. Empty input returns an empty string.
+[[nodiscard]] Result<std::string> decrypt_aes256_gcm(std::string_view key_material,
+                                                     std::string_view encoded);
+
 }  // namespace rsscat::crypto

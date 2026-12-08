@@ -1231,6 +1231,40 @@ Result<std::vector<AuditLog>> Repository::admin_list_audit_logs(int limit, int o
   return out;
 }
 
+Result<std::optional<std::string>> Repository::get_app_setting(std::string_view key) {
+  auto st = conn_.prepare("SELECT value_json FROM app_settings WHERE key = ?;");
+  if (!st) return std::unexpected(st.error());
+  if (auto r = st->bind_text(1, key); !r) return std::unexpected(r.error());
+  auto row = st->step();
+  if (!row) return std::unexpected(row.error());
+  if (!*row) return std::optional<std::string>{std::nullopt};
+  return std::optional<std::string>{st->col_text(0)};
+}
+
+Result<void> Repository::set_app_setting(std::string_view key, std::string_view value_json,
+                                         std::optional<std::int64_t> updated_by,
+                                         std::int64_t now) {
+  auto st = conn_.prepare(
+      "INSERT INTO app_settings(key, value_json, updated_by, updated_at) VALUES(?, ?, ?, ?) "
+      "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, "
+      "updated_by = excluded.updated_by, updated_at = excluded.updated_at;");
+  if (!st) return std::unexpected(st.error());
+  if (auto r = st->bind_text(1, key); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_text(2, value_json); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_opt_int64(3, updated_by); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_int64(4, now > 0 ? now : time_util::now_epoch_sec()); !r) {
+    return std::unexpected(r.error());
+  }
+  return st->step_done();
+}
+
+Result<void> Repository::delete_app_setting(std::string_view key) {
+  auto st = conn_.prepare("DELETE FROM app_settings WHERE key = ?;");
+  if (!st) return std::unexpected(st.error());
+  if (auto r = st->bind_text(1, key); !r) return std::unexpected(r.error());
+  return st->step_done();
+}
+
 Result<void> Repository::cleanup_expired(std::int64_t now, std::int64_t delivery_retention_days) {
   Transaction tx(conn_);
   if (auto r = tx.begin(); !r) return std::unexpected(r.error());

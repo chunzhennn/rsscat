@@ -15,6 +15,7 @@ import {
 import { api, ApiError } from '@/api/client';
 import type { UserRole } from '@/api/types';
 import { useAuth } from '@/auth/AuthContext';
+import { AdminLlmConfigCard } from '@/components/AdminLlmConfigCard';
 import { ComicButton, StampBadge } from '@/components/ui';
 import { formatEpoch } from '@/lib/format';
 import { useMascot } from '@/mascot/MascotContext';
@@ -53,19 +54,6 @@ export const AdminPage: React.FC = () => {
     },
     onError: (err) => {
       say('angry', err instanceof ApiError ? err.message : '操作失败', 5000);
-    },
-  });
-
-  const reloadLlmMutation = useMutation({
-    mutationFn: () => api.adminReloadLlm(),
-    onSuccess: (res) => {
-      queryClient.invalidateQueries({ queryKey: ['admin-llm'] });
-      queryClient.invalidateQueries({ queryKey: ['dsl-reference'] });
-      queryClient.invalidateQueries({ queryKey: ['admin-audit'] });
-      say('happy', `摘要服务配置已重新加载，当前可用 ${res.llm.presets.length} 个预设。`, 5000);
-    },
-    onError: (err) => {
-      say('wet', err instanceof ApiError ? err.message : '重载失败', 6000);
     },
   });
 
@@ -258,77 +246,8 @@ export const AdminPage: React.FC = () => {
         </div>
       </section>
 
-      {/* Summary Service Config Reload */}
-      <section className="comic-card bg-paper p-5 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="font-display font-bold text-lg flex items-center gap-2">
-              <Cpu className="w-5 h-5 text-[#B87C10]" />
-              <span>摘要服务配置</span>
-            </h2>
-            {llm && (
-              <p className="text-xs text-latte mt-0.5">
-                默认预设：<code>{llm.default_abstract_preset}</code> · 当前共 {llm.presets.length} 个可用预设
-              </p>
-            )}
-          </div>
-          <ComicButton
-            variant="butter"
-            disabled={reloadLlmMutation.isPending}
-            onClick={() => reloadLlmMutation.mutate()}
-          >
-            <RefreshCw className={`w-4 h-4 ${reloadLlmMutation.isPending ? 'animate-spin' : ''}`} />
-            <span>重新加载配置</span>
-          </ComicButton>
-        </div>
-
-        {llm && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="space-y-2">
-              <div className="text-xs font-bold text-latte">服务节点</div>
-              {(llm.providers ?? []).map((p) => (
-                <div
-                  key={p.name}
-                  className="rounded-2xl border border-latte-light bg-cream/70 p-3 text-xs space-y-1"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono font-bold text-cocoa">{p.name}</span>
-                    <div className="flex gap-1">
-                      <StampBadge tone="warm">{p.protocol}</StampBadge>
-                      <StampBadge tone={p.has_api_key ? 'matcha' : 'rain'}>
-                        {p.has_api_key ? '密钥已配置' : '未配置密钥'}
-                      </StampBadge>
-                    </div>
-                  </div>
-                  <div className="font-mono text-latte truncate">{p.base_url}</div>
-                </div>
-              ))}
-            </div>
-
-            <div className="space-y-2">
-              <div className="text-xs font-bold text-latte">可用预设</div>
-              {llm.presets.map((p) => (
-                <div
-                  key={p.name}
-                  className="rounded-2xl border border-latte-light bg-cream/70 p-3 text-xs space-y-1"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono font-bold text-cocoa">{p.name}</span>
-                    <div className="flex gap-1">
-                      <StampBadge tone={p.is_default_abstract ? 'adzuki' : 'warm'}>
-                        {p.is_default_abstract ? '默认' : p.mode}
-                      </StampBadge>
-                      {p.provider && <StampBadge tone="butter">{p.provider}</StampBadge>}
-                    </div>
-                  </div>
-                  <div className="font-mono text-latte">model: {p.model ?? '-'}</div>
-                  {p.description && <div className="text-cocoa/80">{p.description}</div>}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </section>
+      {/* Editable LLM Summary & Filter Config */}
+      <AdminLlmConfigCard llm={llm} isLoading={llmQuery.isLoading} />
 
       {/* Audit Log Timeline */}
       <section className="comic-card bg-paper p-5 space-y-3">

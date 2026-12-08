@@ -10,7 +10,9 @@ import type {
   Feed,
   FeedFetchSummary,
   FeedInput,
+  LlmConfigUpdateInput,
   LlmMetadata,
+  LlmPresetTestResult,
   MeResponse,
   PushChannel,
   SeenArticle,
@@ -255,6 +257,18 @@ export const api = {
   },
   adminLlm() {
     return apiRequest<LlmMetadata>('/api/v1/admin/llm');
+  },
+  adminUpdateLlm(payload: LlmConfigUpdateInput) {
+    return apiRequest<{ saved: boolean; llm: LlmMetadata }>('/api/v1/admin/llm', {
+      method: 'PUT',
+      body: payload,
+    });
+  },
+  adminTestLlmPreset(payload: { preset: string; text?: string }) {
+    return apiRequest<LlmPresetTestResult>('/api/v1/admin/llm/test', {
+      method: 'POST',
+      body: payload,
+    });
   },
   adminReloadLlm() {
     return apiRequest<{ reloaded: boolean; llm: LlmMetadata }>('/api/v1/admin/llm/reload', {

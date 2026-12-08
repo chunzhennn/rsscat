@@ -1251,19 +1251,126 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
     co_return http::Response::json(200, ctx->llm->presets_metadata_json(true));
   });
 
+  r.add("PUT", "/api/v1/admin/llm", [ctx](http::Request& req) -> asio::awaitable<http::Response> {
+    auto auth = co_await require_admin(*ctx, req, true);
+    if (!auth) co_return http::Response::error(auth.error());
+    auto body = req.parse_json_body();
+    if (!body) co_return http::Response::error(body.error());
+
+    auto next_cfg = ctx->llm->parse_admin_update_json(*body);
+    if (!next_cfg) co_return http::Response::error(next_cfg.error());
+
+    auto serialized =
+        llm_svc::serialize_llm_config_for_db(*next_cfg, ctx->config.security.session_secret);
+    if (!serialized) co_return http::Response::error(serialized.error());
+
+    const auto now = time_util::now_epoch_sec();
+    auto saved = co_await ctx->db->exec(
+        [payload = std::move(*serialized), actor = auth->user.id, now](db::Repository& repo) {
+          return repo.set_app_setting(llm_svc::kDbSettingsKey, payload, actor, now);
+        });
+    if (!saved) co_return http::Response::error(saved.error());
+
+    const auto provider_count = next_cfg->providers.size();
+    const auto preset_count = next_cfg->presets.size();
+    const auto default_preset = next_cfg->default_abstract_preset;
+
+    if (auto rr = ctx->llm->reload(std::move(*next_cfg), "database"); !rr) {
+      co_return http::Response::error(rr.error());
+    }
+
+    db::AuditLog log;
+    log.actor_user_id = auth->user.id;
+    log.action = "admin.llm.update";
+    log.target_type = "llm_config";
+    log.target_id = "database";
+    log.detail_json = nlohmann::json{
+                          {"provider_count", provider_count},
+                          {"preset_count", preset_count},
+                          {"default_abstract_preset", default_preset},
+                      }
+                          .dump();
+    log.created_at = now;
+    (void)co_await ctx->db->exec([log](db::Repository& repo) { return repo.insert_audit_log(log); });
+
+    co_return http::Response::json(200, {
+        {"saved", true},
+        {"llm", ctx->llm->presets_metadata_json(true)},
+    });
+  });
+
+  r.add("POST", "/api/v1/admin/llm/test", [ctx](http::Request& req) -> asio::awaitable<http::Response> {
+    auto auth = co_await require_admin(*ctx, req, true);
+    if (!auth) co_return http::Response::error(auth.error());
+    auto body = req.parse_json_body();
+    if (!body) co_return http::Response::error(body.error());
+
+    if (!body->contains("preset") || !(*body)["preset"].is_string()) {
+      co_return http::Response::error(
+          Error{ErrorCode::InvalidArgument, "preset name is required"});
+    }
+    const std::string preset = (*body)["preset"].get<std::string>();
+    if (preset.empty()) {
+      co_return http::Response::error(
+          Error{ErrorCode::InvalidArgument, "preset name must not be empty"});
+    }
+    std::string sample_text;
+    if (body->contains("text") && (*body)["text"].is_string()) {
+      sample_text = (*body)["text"].get<std::string>();
+    }
+
+    auto res = co_await ctx->llm->test_preset(auth->user.id, preset, sample_text);
+    if (!res) {
+      if (res.error().code == ErrorCode::NotFound) {
+        co_return http::Response::error(res.error());
+      }
+      co_return http::Response::json(200, {
+          {"ok", false},
+          {"preset", preset},
+          {"code", std::string(to_string(res.error().code))},
+          {"error", res.error().message},
+      });
+    }
+
+    nlohmann::json out = {
+        {"ok", true},
+        {"preset", res->preset},
+        {"mode", std::string(config::to_string(res->mode))},
+        {"output", res->raw_output},
+        {"latency_ms", res->latency_ms},
+    };
+    if (res->bool_result.has_value()) {
+      out["bool_result"] = *res->bool_result;
+    }
+    co_return http::Response::json(200, std::move(out));
+  });
+
   r.add("POST", "/api/v1/admin/llm/reload", [ctx](http::Request& req) -> asio::awaitable<http::Response> {
     auto auth = co_await require_admin(*ctx, req, true);
     if (!auth) co_return http::Response::error(auth.error());
 
     Result<config::LlmConfig> next_cfg = make_error(ErrorCode::ConfigError, "no config source path");
+    std::string source = "config";
+    std::string target_id = ctx->config.source_path;
     if (ctx->llm_config_loader) {
       next_cfg = ctx->llm_config_loader();
-    } else if (!ctx->config.source_path.empty()) {
-      next_cfg = config::load_llm_config_file(ctx->config.source_path);
+    } else {
+      auto db_raw = co_await ctx->db->exec([](db::Repository& repo) {
+        return repo.get_app_setting(llm_svc::kDbSettingsKey);
+      });
+      if (!db_raw) co_return http::Response::error(db_raw.error());
+      if (db_raw->has_value()) {
+        next_cfg = llm_svc::deserialize_llm_config_from_db(
+            **db_raw, ctx->config.security.session_secret);
+        source = "database";
+        target_id = "database";
+      } else if (!ctx->config.source_path.empty()) {
+        next_cfg = config::load_llm_config_file(ctx->config.source_path);
+      }
     }
     if (!next_cfg) co_return http::Response::error(next_cfg.error());
 
-    if (auto rr = ctx->llm->reload(std::move(*next_cfg)); !rr) {
+    if (auto rr = ctx->llm->reload(std::move(*next_cfg), source); !rr) {
       co_return http::Response::error(rr.error());
     }
 
@@ -1271,8 +1378,12 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
     log.actor_user_id = auth->user.id;
     log.action = "admin.llm.reload";
     log.target_type = "llm_config";
-    log.target_id = ctx->config.source_path;
-    log.detail_json = nlohmann::json{{"preset_count", ctx->llm->list_presets().size()}}.dump();
+    log.target_id = target_id;
+    log.detail_json = nlohmann::json{
+                          {"source", source},
+                          {"preset_count", ctx->llm->list_presets().size()},
+                      }
+                          .dump();
     log.created_at = time_util::now_epoch_sec();
     (void)co_await ctx->db->exec([log](db::Repository& repo) { return repo.insert_audit_log(log); });
 

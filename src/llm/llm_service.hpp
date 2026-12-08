@@ -74,13 +74,38 @@ struct PresetInfo {
   bool is_default_abstract = false;
 };
 
+inline constexpr std::string_view kDbSettingsKey = "llm_config";
+
+/// Serializes an LlmConfig into JSON for SQLite persistence, encrypting provider API keys
+/// with AES-256-GCM derived from `encryption_secret`.
+[[nodiscard]] Result<std::string> serialize_llm_config_for_db(
+    const config::LlmConfig& cfg, std::string_view encryption_secret);
+
+/// Deserializes and validates an LlmConfig previously stored in SQLite, decrypting provider API keys.
+[[nodiscard]] Result<config::LlmConfig> deserialize_llm_config_from_db(
+    std::string_view json_str, std::string_view encryption_secret);
+
+struct PresetTestResult {
+  std::string preset;
+  config::LlmPresetMode mode = config::LlmPresetMode::Text;
+  std::string raw_output;
+  std::optional<bool> bool_result;
+  std::int64_t latency_ms = 0;
+};
+
 class LlmService {
  public:
   LlmService(config::LlmConfig cfg, std::shared_ptr<db::Database> db,
-             std::shared_ptr<llm::http_transport> transport = nullptr);
+             std::shared_ptr<llm::http_transport> transport = nullptr,
+             std::string config_source = "config");
 
   /// Atomically swaps the server-configured LLM providers & presets (safe during live traffic).
-  Result<void> reload(config::LlmConfig next_cfg);
+  Result<void> reload(config::LlmConfig next_cfg, std::string config_source = {});
+
+  /// Parses & validates an admin PUT JSON payload into an LlmConfig, preserving existing provider
+  /// API keys when omitted/empty unless `clear_api_key: true` is set.
+  [[nodiscard]] Result<config::LlmConfig> parse_admin_update_json(
+      const nlohmann::json& body) const;
 
   [[nodiscard]] boost::asio::awaitable<Result<std::string>> abstract_text(
       std::int64_t user_id, std::optional<std::int64_t> feed_id,
@@ -91,10 +116,14 @@ class LlmService {
       std::int64_t user_id, std::optional<std::int64_t> feed_id, std::string_view preset_name,
       std::span<const std::string> parts, bool dry_run = false);
 
+  [[nodiscard]] boost::asio::awaitable<Result<PresetTestResult>> test_preset(
+      std::int64_t user_id, std::string_view preset_name, std::string_view sample_text);
+
   [[nodiscard]] bool has_preset(std::string_view name,
                                 std::optional<config::LlmPresetMode> expected_mode = std::nullopt) const;
   [[nodiscard]] std::string default_abstract_preset() const;
   [[nodiscard]] std::int64_t max_calls_per_article() const;
+  [[nodiscard]] std::string config_source() const;
   [[nodiscard]] std::vector<PresetInfo> list_presets() const;
   [[nodiscard]] nlohmann::json presets_metadata_json(bool include_provider_details) const;
 
@@ -102,9 +131,10 @@ class LlmService {
   struct Snapshot {
     config::LlmConfig cfg;
     std::map<std::string, llm::endpoint> endpoints;
+    std::string source = "config";
   };
 
-  static std::shared_ptr<const Snapshot> build_snapshot(config::LlmConfig cfg);
+  static std::shared_ptr<const Snapshot> build_snapshot(config::LlmConfig cfg, std::string source);
   std::shared_ptr<const Snapshot> current_snapshot() const;
 
   [[nodiscard]] boost::asio::awaitable<Result<std::string>> invoke_preset(

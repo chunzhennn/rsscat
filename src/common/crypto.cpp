@@ -163,4 +163,117 @@ bool constant_time_equals(std::string_view a, std::string_view b) noexcept {
   return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
 }
 
+namespace {
+
+constexpr std::string_view kAesGcmPrefix = "enc:v1:";
+constexpr std::size_t kAesGcmIvLen = 12;
+constexpr std::size_t kAesGcmTagLen = 16;
+
+std::vector<std::uint8_t> derive_aes256_key(std::string_view key_material) {
+  std::string domain = "rsscat:v1:aes256gcm:";
+  domain.append(key_material);
+  return sha256_raw(domain);
+}
+
+struct EvpCipherCtxGuard {
+  EVP_CIPHER_CTX* ctx = nullptr;
+  ~EvpCipherCtxGuard() {
+    if (ctx) EVP_CIPHER_CTX_free(ctx);
+  }
+};
+
+}  // namespace
+
+Result<std::string> encrypt_aes256_gcm(std::string_view key_material, std::string_view plaintext) {
+  if (plaintext.empty()) {
+    return std::string{};
+  }
+  auto key = derive_aes256_key(key_material);
+  auto iv = random_bytes(kAesGcmIvLen);
+  if (!iv) return std::unexpected(iv.error());
+
+  EvpCipherCtxGuard guard{EVP_CIPHER_CTX_new()};
+  if (!guard.ctx) {
+    return make_error(ErrorCode::Internal, "failed to allocate EVP_CIPHER_CTX");
+  }
+  if (EVP_EncryptInit_ex(guard.ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) != 1 ||
+      EVP_CIPHER_CTX_ctrl(guard.ctx, EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(kAesGcmIvLen),
+                          nullptr) != 1 ||
+      EVP_EncryptInit_ex(guard.ctx, nullptr, nullptr, key.data(), iv->data()) != 1) {
+    return make_error(ErrorCode::Internal, "AES-256-GCM encrypt init failed");
+  }
+
+  std::vector<std::uint8_t> buf(kAesGcmIvLen + plaintext.size() + kAesGcmTagLen);
+  std::memcpy(buf.data(), iv->data(), kAesGcmIvLen);
+
+  int out_len = 0;
+  if (EVP_EncryptUpdate(guard.ctx, buf.data() + kAesGcmIvLen, &out_len,
+                        reinterpret_cast<const unsigned char*>(plaintext.data()),
+                        static_cast<int>(plaintext.size())) != 1) {
+    return make_error(ErrorCode::Internal, "AES-256-GCM encrypt update failed");
+  }
+  int final_len = 0;
+  if (EVP_EncryptFinal_ex(guard.ctx, buf.data() + kAesGcmIvLen + out_len, &final_len) != 1) {
+    return make_error(ErrorCode::Internal, "AES-256-GCM encrypt final failed");
+  }
+  const std::size_t ct_len = static_cast<std::size_t>(out_len + final_len);
+  buf.resize(kAesGcmIvLen + ct_len + kAesGcmTagLen);
+  if (EVP_CIPHER_CTX_ctrl(guard.ctx, EVP_CTRL_GCM_GET_TAG, static_cast<int>(kAesGcmTagLen),
+                          buf.data() + kAesGcmIvLen + ct_len) != 1) {
+    return make_error(ErrorCode::Internal, "AES-256-GCM get tag failed");
+  }
+  return std::string(kAesGcmPrefix) + base64url_encode(buf);
+}
+
+Result<std::string> decrypt_aes256_gcm(std::string_view key_material, std::string_view encoded) {
+  if (encoded.empty()) {
+    return std::string{};
+  }
+  if (!encoded.starts_with(kAesGcmPrefix)) {
+    return make_error(ErrorCode::InvalidArgument, "unsupported ciphertext prefix");
+  }
+  auto raw = base64url_decode(encoded.substr(kAesGcmPrefix.size()));
+  if (!raw) return std::unexpected(raw.error());
+  if (raw->size() < kAesGcmIvLen + kAesGcmTagLen) {
+    return make_error(ErrorCode::InvalidArgument, "ciphertext is truncated");
+  }
+
+  const std::size_t ct_len = raw->size() - kAesGcmIvLen - kAesGcmTagLen;
+  const std::uint8_t* iv = raw->data();
+  const std::uint8_t* ct = raw->data() + kAesGcmIvLen;
+  const std::uint8_t* tag = raw->data() + kAesGcmIvLen + ct_len;
+
+  auto key = derive_aes256_key(key_material);
+  EvpCipherCtxGuard guard{EVP_CIPHER_CTX_new()};
+  if (!guard.ctx) {
+    return make_error(ErrorCode::Internal, "failed to allocate EVP_CIPHER_CTX");
+  }
+  if (EVP_DecryptInit_ex(guard.ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) != 1 ||
+      EVP_CIPHER_CTX_ctrl(guard.ctx, EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(kAesGcmIvLen),
+                          nullptr) != 1 ||
+      EVP_DecryptInit_ex(guard.ctx, nullptr, nullptr, key.data(), iv) != 1) {
+    return make_error(ErrorCode::Internal, "AES-256-GCM decrypt init failed");
+  }
+
+  std::string out(ct_len, '\0');
+  int out_len = 0;
+  if (ct_len > 0 &&
+      EVP_DecryptUpdate(guard.ctx, reinterpret_cast<unsigned char*>(out.data()), &out_len, ct,
+                        static_cast<int>(ct_len)) != 1) {
+    return make_error(ErrorCode::Internal, "AES-256-GCM decrypt update failed");
+  }
+  if (EVP_CIPHER_CTX_ctrl(guard.ctx, EVP_CTRL_GCM_SET_TAG, static_cast<int>(kAesGcmTagLen),
+                          const_cast<std::uint8_t*>(tag)) != 1) {
+    return make_error(ErrorCode::Internal, "AES-256-GCM set tag failed");
+  }
+  int final_len = 0;
+  if (EVP_DecryptFinal_ex(guard.ctx, reinterpret_cast<unsigned char*>(out.data()) + out_len,
+                          &final_len) != 1) {
+    return make_error(ErrorCode::InvalidArgument,
+                      "AES-256-GCM authentication failed (wrong session_secret or corrupted data)");
+  }
+  out.resize(static_cast<std::size_t>(out_len + final_len));
+  return out;
+}
+
 }  // namespace rsscat::crypto

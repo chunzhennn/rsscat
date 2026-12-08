@@ -32,6 +32,39 @@ TEST(CryptoTest, RandomSha256HmacAndBase64Url) {
   EXPECT_EQ(*dec, raw);
 }
 
+TEST(CryptoTest, Aes256GcmRoundTripTamperAndWrongKey) {
+  const std::string key = "session-secret-material-at-least-32-chars-long";
+  const std::string plain = "sk-live-secret-token-value-1234567890";
+
+  auto enc1 = crypto::encrypt_aes256_gcm(key, plain);
+  auto enc2 = crypto::encrypt_aes256_gcm(key, plain);
+  ASSERT_TRUE(enc1.has_value()) << enc1.error().message;
+  ASSERT_TRUE(enc2.has_value()) << enc2.error().message;
+  EXPECT_TRUE(enc1->starts_with("enc:v1:"));
+  EXPECT_EQ(enc1->find(plain), std::string::npos);
+  EXPECT_NE(*enc1, *enc2);  // random IV each time
+
+  auto dec = crypto::decrypt_aes256_gcm(key, *enc1);
+  ASSERT_TRUE(dec.has_value()) << dec.error().message;
+  EXPECT_EQ(*dec, plain);
+
+  // Empty string round-trip
+  auto empty_enc = crypto::encrypt_aes256_gcm(key, "");
+  ASSERT_TRUE(empty_enc.has_value());
+  EXPECT_TRUE(empty_enc->empty());
+  auto empty_dec = crypto::decrypt_aes256_gcm(key, "");
+  ASSERT_TRUE(empty_dec.has_value());
+  EXPECT_TRUE(empty_dec->empty());
+
+  // Wrong key fails authentication
+  EXPECT_FALSE(crypto::decrypt_aes256_gcm("wrong-key-material-0000000000000000", *enc1).has_value());
+
+  // Tampered ciphertext fails authentication
+  std::string tampered = *enc1;
+  tampered.back() = (tampered.back() == 'A') ? 'B' : 'A';
+  EXPECT_FALSE(crypto::decrypt_aes256_gcm(key, tampered).has_value());
+}
+
 TEST(NetTest, SsrfBlockingAndAllowCidrs) {
   namespace ip = boost::asio::ip;
   EXPECT_TRUE(net::is_blocked_ssrf_ip(ip::make_address("127.0.0.1")));

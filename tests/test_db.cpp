@@ -184,5 +184,40 @@ TEST(DatabaseTest, OAuthStateIsSingleUse) {
   EXPECT_FALSE(c2->has_value());
 }
 
+TEST(DatabaseTest, AppSettingsCrudAndUpsert) {
+  auto db_res = Database::open(":memory:");
+  ASSERT_TRUE(db_res.has_value());
+  auto db = *db_res;
+  const auto now = time_util::now_epoch_sec();
+
+  auto missing = db->sync([](Repository& r) { return r.get_app_setting("llm_config"); });
+  ASSERT_TRUE(missing.has_value());
+  EXPECT_FALSE(missing->has_value());
+
+  ASSERT_TRUE(
+      db->sync([&](Repository& r) {
+          return r.set_app_setting("llm_config", R"({"version":1})", std::nullopt, now);
+        }).has_value());
+  auto got = db->sync([](Repository& r) { return r.get_app_setting("llm_config"); });
+  ASSERT_TRUE(got.has_value());
+  ASSERT_TRUE(got->has_value());
+  EXPECT_EQ(**got, R"({"version":1})");
+
+  // Upsert overwrites cleanly
+  ASSERT_TRUE(
+      db->sync([&](Repository& r) {
+          return r.set_app_setting("llm_config", R"({"version":2})", std::nullopt, now + 5);
+        }).has_value());
+  auto got2 = db->sync([](Repository& r) { return r.get_app_setting("llm_config"); });
+  ASSERT_TRUE(got2.has_value());
+  ASSERT_TRUE(got2->has_value());
+  EXPECT_EQ(**got2, R"({"version":2})");
+
+  ASSERT_TRUE(db->sync([](Repository& r) { return r.delete_app_setting("llm_config"); }).has_value());
+  auto after_del = db->sync([](Repository& r) { return r.get_app_setting("llm_config"); });
+  ASSERT_TRUE(after_del.has_value());
+  EXPECT_FALSE(after_del->has_value());
+}
+
 }  // namespace
 }  // namespace rsscat::db

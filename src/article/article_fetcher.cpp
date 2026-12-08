@@ -312,6 +312,66 @@ std::string truncate_utf8(std::string_view s, std::size_t max_bytes) {
   return std::string(s.substr(0, cut));
 }
 
+namespace {
+
+std::size_t utf8_char_step(unsigned char lead) noexcept {
+  if ((lead & 0x80) == 0) return 1;
+  if ((lead & 0xE0) == 0xC0) return 2;
+  if ((lead & 0xF0) == 0xE0) return 3;
+  if ((lead & 0xF8) == 0xF0) return 4;
+  return 1;
+}
+
+}  // namespace
+
+std::string truncate_utf8_chars(std::string_view s, std::size_t max_chars) {
+  if (max_chars == 0 || s.empty()) {
+    return {};
+  }
+  std::size_t chars = 0;
+  std::size_t pos = 0;
+  while (pos < s.size()) {
+    const std::size_t step = utf8_char_step(static_cast<unsigned char>(s[pos]));
+    if (pos + step > s.size()) {
+      break;
+    }
+    if (chars == max_chars) {
+      return std::string(s.substr(0, pos));
+    }
+    ++chars;
+    pos += step;
+  }
+  return std::string(s.substr(0, pos));
+}
+
+std::string truncate_utf8_chars_ellipsis(std::string_view s, std::size_t max_chars) {
+  if (max_chars == 0 || s.empty()) {
+    return {};
+  }
+  std::size_t chars = 0;
+  std::size_t pos = 0;
+  bool truncated = false;
+  while (pos < s.size()) {
+    const std::size_t step = utf8_char_step(static_cast<unsigned char>(s[pos]));
+    if (pos + step > s.size()) {
+      break;
+    }
+    if (chars == max_chars) {
+      truncated = true;
+      break;
+    }
+    ++chars;
+    pos += step;
+  }
+  if (!truncated) {
+    return std::string(s.substr(0, pos));
+  }
+  if (max_chars <= 3) {
+    return truncate_utf8_chars(s, max_chars);
+  }
+  return truncate_utf8_chars(s, max_chars - 3) + "...";
+}
+
 std::string strip_html_to_text(std::string_view html) {
   return strip_html_impl(html, false);
 }

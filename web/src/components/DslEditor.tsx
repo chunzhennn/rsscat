@@ -146,12 +146,12 @@ export const DslEditor: React.FC<DslEditorProps> = ({
       list.push({
         label: `"${preset.name}"`,
         type: 'constant',
-        detail: `摘要预设 (${preset.mode})`,
+        detail: `LLM 预设 (${preset.mode === 'bool' ? '分类' : '摘要'})`,
         info: preset.description || undefined,
       });
     }
-    for (const kw of ['and', 'or', 'not', 'in', 'not in', 'true', 'false']) {
-      list.push({ label: kw, type: 'keyword', detail: '关键字' });
+    for (const kw of ['and', 'or', 'not', 'in', 'not in', 'true', 'false', 'null']) {
+      list.push({ label: kw, type: 'keyword', detail: '关键字 / 常量' });
     }
     return list;
   }, [reference]);

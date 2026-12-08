@@ -122,6 +122,12 @@ class Repository {
   Result<void> insert_audit_log(const AuditLog& log);
   Result<std::vector<AuditLog>> admin_list_audit_logs(int limit = 100, int offset = 0);
 
+  // --- Application Settings (persisted admin config) ---
+  Result<std::optional<std::string>> get_app_setting(std::string_view key);
+  Result<void> set_app_setting(std::string_view key, std::string_view value_json,
+                               std::optional<std::int64_t> updated_by, std::int64_t now);
+  Result<void> delete_app_setting(std::string_view key);
+
   // --- Maintenance ---
   Result<void> cleanup_expired(std::int64_t now, std::int64_t delivery_retention_days);
 
