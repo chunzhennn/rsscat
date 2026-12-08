@@ -1,0 +1,11 @@
+apiVersion: v2
+name: rsscat
+description: Multi-tenant RSS blog monitor and group notification service with Xiaodouni web UI
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - rss
+  - atom
+  - webhook
+  - rsscat

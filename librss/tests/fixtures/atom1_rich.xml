@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:media="https://search.yahoo.com/mrss/"
+      xml:lang="zh-CN"
+      xml:base="https://blog.example.org/tech/">
+  <id>urn:uuid:60a76c80-d399-11d9-b93C-0003939e0af6</id>
+  <title type="text">Tech Engineering Blog</title>
+  <subtitle type="html">Deep dives into &lt;em&gt;systems&lt;/em&gt;</subtitle>
+  <updated>2026-12-02T10:20:30+08:00</updated>
+  <link href="atom.xml" rel="self" type="application/atom+xml"/>
+  <link href="/tech" rel="alternate" type="text/html"/>
+  <author>
+    <name>Zhang Wei</name>
+    <email>zw@example.org</email>
+    <uri>/authors/zw</uri>
+  </author>
+  <category term="systems" scheme="https://blog.example.org/cat" label="Systems"/>
+  <rights>CC-BY-4.0</rights>
+  <generator>CustomAtomGen 2.0</generator>
+  <logo>/img/logo.svg</logo>
+  <icon>/favicon.ico</icon>
+
+  <entry xml:base="posts/2026/">
+    <id>https://blog.example.org/tech/posts/2026/first</id>
+    <title>First Post</title>
+    <link href="first.html" rel="alternate" type="text/html"/>
+    <link href="https://cdn.example.org/slides.pdf" rel="enclosure" type="application/pdf" length="4096"/>
+    <link href="first.html#replies" rel="replies"/>
+    <published>2026-12-01T08:00:00Z</published>
+    <updated>2026-12-02T09:00:00.500Z</updated>
+    <summary type="plain">Intro paragraph</summary>
+    <content type="xhtml">
+      <div xmlns="http://www.w3.org/1999/xhtml">Hello <b>world</b> and <em>C++26</em>!</div>
+    </content>
+    <author>
+      <name>Lin Mei</name>
+    </author>
+    <contributor>
+      <name>Reviewer One</name>
+      <email>rev@example.org</email>
+    </contributor>
+    <media:thumbnail url="thumb.png" width="200" height="100"/>
+    <source>
+      <id>urn:source:origin</id>
+      <title>Origin Feed</title>
+      <link href="https://origin.example.net/"/>
+    </source>
+  </entry>
+</feed>

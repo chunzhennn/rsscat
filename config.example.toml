@@ -1,0 +1,73 @@
+[server]
+bind = "127.0.0.1"
+port = 8080
+public_base_url = "http://127.0.0.1:8080"
+worker_threads = 4
+trust_proxy_headers = false
+database_path = "./data/rsscat.db"
+static_dir = "${RSSCAT_STATIC_DIR:-./web/dist}"
+session_ttl_hours = 168
+post_login_redirect_url = "/"
+allowed_cors_origins = []
+log_level = "info"
+
+[security]
+session_secret = "${SESSION_SECRET:-change-me-to-a-random-32-character-secret}"
+allow_private_webhook_cidrs = []
+allow_private_feed_cidrs = []
+min_poll_interval_seconds = 300
+max_poll_interval_seconds = 604800
+default_poll_interval_seconds = 1800
+max_feeds_per_user = 200
+max_webhooks_per_user = 50
+max_articles_per_poll = 25
+delivery_retention_days = 30
+
+[oauth]
+provider_type = "oidc"
+issuer_url = "${OAUTH_ISSUER_URL:-https://auth.example.com/application/o/rsscat/}"
+client_id = "${OAUTH_CLIENT_ID:-rsscat}"
+client_secret = "${OAUTH_CLIENT_SECRET:-change-me}"
+scopes = ["openid", "profile", "email"]
+admin_emails = ["admin@example.com"]
+admin_subjects = []
+admin_claim = "groups"
+admin_claim_values = ["rsscat-admins"]
+
+[llm]
+default_abstract_preset = "default"
+max_concurrent_requests = 8
+max_calls_per_user_per_hour = 120
+max_calls_per_article = 3
+
+[llm.providers.openrouter]
+protocol = "openai_chat"
+base_url = "https://openrouter.ai/api/v1"
+api_key = "${OPENROUTER_API_KEY:-}"
+timeout_ms = 60000
+max_retries = 2
+
+[llm.presets.default]
+provider = "openrouter"
+model = "google/gemma-3-12b-it"
+mode = "text"
+description = "Concise 2-4 sentence summary in the article's language"
+max_tokens = 300
+temperature = 0.2
+max_input_chars = 16000
+system_prompt = """
+Summarize the following article concisely in 2-4 plain sentences.
+Focus on key facts and takeaways. Output only the summary text.
+"""
+
+[llm.presets.zh_brief]
+provider = "openrouter"
+model = "google/gemma-3-12b-it"
+mode = "text"
+description = "Concise Chinese summary (up to 3 sentences)"
+max_tokens = 300
+temperature = 0.2
+max_input_chars = 16000
+system_prompt = """
+用简洁的中文在 3 句话以内总结文章核心内容，仅输出摘要正文。
+"""

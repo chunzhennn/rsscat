@@ -1,0 +1,783 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  BookOpen,
+  CheckCircle2,
+  Filter,
+  FlaskConical,
+  Play,
+  Save,
+  SlidersHorizontal,
+  XCircle,
+} from 'lucide-react';
+import { api, ApiError } from '@/api/client';
+import type { DslPreviewItem, DslValidationIssue } from '@/api/types';
+import { DslEditor, type DslEditorHandle } from '@/components/DslEditor';
+import { ComicButton, PawPrintIcon, PawSwitch, StampBadge } from '@/components/ui';
+import { CTF_FILTER_PRESETS } from '@/lib/filterPresets';
+import { useMascot } from '@/mascot/MascotContext';
+
+interface SamplePost {
+  title: string;
+  tagsText: string;
+  summary: string;
+}
+
+const SAMPLE_CTF_POST: SamplePost = {
+  title: '强网杯 Web 反序列化 Writeup',
+  tagsText: 'CTF, Web, Writeup',
+  summary: '复现了本次比赛的一道 PHP 反序列化与绕过链题目，整理了完整的利用思路和 exp。',
+};
+
+const SAMPLE_LIFE_POST: SamplePost = {
+  title: '周末和朋友吃火锅的日常碎碎念',
+  tagsText: '生活, 日常',
+  summary: '难得周末休息一天，打卡了学校旁边新开的火锅店，顺便拍了几张猫猫照片。',
+};
+
+const VARIABLE_DESCRIPTIONS: Array<{ token: string; label: string }> = [
+  { token: 'title', label: '文章标题' },
+  { token: 'tags', label: '文章标签列表' },
+  { token: 'plain_content', label: '文章纯文本正文' },
+  { token: 'summary', label: '文章简介' },
+  { token: 'author', label: '作者名' },
+  { token: 'feed.title', label: '博客名称' },
+];
+
+const COMMON_SNIPPETS: Array<{ label: string; code: string; desc: string }> = [
+  { label: '排除某标签', code: 'not has_tag("生活")', desc: '跳过带有指定标签的文章' },
+  { label: '包含某标签', code: 'has_tag("CTF")', desc: '只匹配带有指定标签的文章' },
+  { label: '标题不含关键词', code: 'not icontains(title, "日常")', desc: '忽略大小写检查标题是否包含关键词' },
+  { label: '标题正则匹配', code: 'matches(title, "(?i)writeup|ctf")', desc: '用正则表达式匹配标题或正文' },
+  { label: '多个条件组合', code: 'not has_tag("生活") and not icontains(title, "随笔")', desc: '使用 and / or / not 自由组合条件' },
+  { label: '截取摘要字数', code: 'truncate(plain_content, 160)', desc: '把群消息简介控制在合适长度' },
+];
+
+export const DslStudioPage: React.FC = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const queryClient = useQueryClient();
+  const { say } = useMascot();
+
+  const initialFeedId = searchParams.get('feedId') ? Number(searchParams.get('feedId')) : null;
+  const [selectedFeedId, setSelectedFeedId] = useState<number | null>(initialFeedId);
+  const [filterExpr, setFilterExpr] = useState('');
+  const [titleExpr, setTitleExpr] = useState('');
+  const [descExpr, setDescExpr] = useState('');
+  const [showStyleSection, setShowStyleSection] = useState(false);
+  const [activeField, setActiveField] = useState<'filter_expr' | 'title_expr' | 'description_expr'>(
+    'filter_expr',
+  );
+
+  // Preview panel state
+  const [previewSource, setPreviewSource] = useState<'sample' | 'feed' | 'url'>(
+    initialFeedId ? 'feed' : 'sample',
+  );
+  const [customFeedUrl, setCustomFeedUrl] = useState('');
+  const [samplePost, setSamplePost] = useState<SamplePost>(SAMPLE_CTF_POST);
+  const [fastPreview, setFastPreview] = useState(true);
+  const [maxItems, setMaxItems] = useState(5);
+  const [previewResults, setPreviewResults] = useState<DslPreviewItem[]>([]);
+  const [previewError, setPreviewError] = useState('');
+  const [showRefDrawer, setShowRefDrawer] = useState(false);
+
+  // Live validation state
+  const [validationIssues, setValidationIssues] = useState<DslValidationIssue[]>([]);
+  const [validationValid, setValidationValid] = useState(true);
+
+  const filterRef = useRef<DslEditorHandle | null>(null);
+  const titleRef = useRef<DslEditorHandle | null>(null);
+  const descRef = useRef<DslEditorHandle | null>(null);
+  const loadedFeedIdRef = useRef<number | null>(null);
+
+  const feedsQuery = useQuery({
+    queryKey: ['feeds'],
+    queryFn: () => api.listFeeds(),
+  });
+  const refQuery = useQuery({
+    queryKey: ['dsl-reference'],
+    queryFn: () => api.getDslReference(),
+    staleTime: 300_000,
+  });
+
+  const feeds = feedsQuery.data?.feeds ?? [];
+  const dslRef = refQuery.data;
+  const hasSummaryPreset = (dslRef?.llm?.presets?.length ?? 0) > 0;
+  const usesSummaryFn =
+    filterExpr.includes('llm_') || titleExpr.includes('llm_') || descExpr.includes('llm_');
+
+  // Load feed expressions only when switching to a newly selected feed
+  useEffect(() => {
+    if (!selectedFeedId) {
+      loadedFeedIdRef.current = null;
+      return;
+    }
+    if (loadedFeedIdRef.current === selectedFeedId) return;
+    const found = feeds.find((f) => f.id === selectedFeedId);
+    if (found) {
+      loadedFeedIdRef.current = selectedFeedId;
+      setFilterExpr(found.filter_expr);
+      setTitleExpr(found.title_expr);
+      setDescExpr(found.description_expr);
+      setShowStyleSection(Boolean(found.title_expr.trim() || found.description_expr.trim()));
+      setPreviewSource('feed');
+      say('think', `已打开「${found.name}」的过滤规则，可以先在右边拿最近文章试跑看看~`);
+    }
+  }, [selectedFeedId, feeds, say]);
+
+  // Debounced live validation
+  useEffect(() => {
+    const timer = window.setTimeout(async () => {
+      if (!filterExpr.trim() && !titleExpr.trim() && !descExpr.trim()) {
+        setValidationIssues([]);
+        setValidationValid(true);
+        return;
+      }
+      try {
+        const res = await api.validateDsl({
+          filter_expr: filterExpr,
+          title_expr: titleExpr,
+          description_expr: descExpr,
+        });
+        setValidationValid(res.valid);
+        setValidationIssues(res.issues);
+        const firstErr = res.issues.find((i) => i.severity === 'error');
+        if (firstErr) {
+          say('angry', `人，第 ${firstErr.line} 行这句规则写得有点小问题，猫帮你标出来了！`);
+        }
+      } catch {
+        // Ignore transient network errors while typing
+      }
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [filterExpr, titleExpr, descExpr, say]);
+
+  const issuesByField = useMemo(() => {
+    const map: Record<string, DslValidationIssue[]> = {
+      filter_expr: [],
+      title_expr: [],
+      description_expr: [],
+    };
+    for (const iss of validationIssues) {
+      (map[iss.field] ??= []).push(iss);
+    }
+    return map;
+  }, [validationIssues]);
+
+  const previewMutation = useMutation({
+    mutationFn: async () => {
+      const payload: Parameters<typeof api.previewDsl>[0] = {
+        filter_expr: filterExpr,
+        title_expr: titleExpr,
+        description_expr: descExpr,
+        dry_run_llm: fastPreview,
+        max_items: maxItems,
+      };
+      if (previewSource === 'feed' && selectedFeedId) {
+        payload.feed_id = selectedFeedId;
+      } else if (previewSource === 'url' && customFeedUrl.trim()) {
+        payload.feed_url = customFeedUrl.trim();
+      } else {
+        const tags = samplePost.tagsText
+          .split(/[,，\s]+/)
+          .map((t) => t.trim())
+          .filter(Boolean);
+        payload.article = {
+          title: samplePost.title,
+          link: 'https://blog.example.com/posts/sample',
+          summary: samplePost.summary,
+          plain_content: samplePost.summary,
+          author: 'Team Member',
+          tags,
+          feed: {
+            title: feeds.find((f) => f.id === selectedFeedId)?.name || '我的博客',
+            url: 'https://blog.example.com/atom.xml',
+          },
+        };
+      }
+      return api.previewDsl(payload);
+    },
+    onMutate: () => {
+      setPreviewError('');
+      say('think', '猫正在对照你的规则试跑一遍，看看哪些文章会发到群里…');
+    },
+    onSuccess: (res) => {
+      setPreviewResults(res.results);
+      setValidationIssues(res.validation.issues);
+      setValidationValid(res.validation.valid);
+      const matched = res.results.filter((r) => r.ok && r.matched).length;
+      const skipped = res.results.filter((r) => r.ok && !r.matched).length;
+      say(
+        'happy',
+        `预览好了！${res.results.length} 篇里有 ${matched} 篇会推到群里，${skipped} 篇会被过滤跳过~`,
+        5000,
+      );
+    },
+    onError: (err) => {
+      const msg = err instanceof ApiError ? err.message : '预览失败，请稍后重试';
+      setPreviewError(msg);
+      say('wet', `预览没跑通：${msg}`, 6000);
+    },
+  });
+
+  const saveToFeedMutation = useMutation({
+    mutationFn: async () => {
+      if (!selectedFeedId) throw new Error('请先选择一个博客');
+      return api.updateFeed(selectedFeedId, {
+        filter_expr: filterExpr,
+        title_expr: titleExpr,
+        description_expr: descExpr,
+      });
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ['feeds'] });
+      say('happy', `「${res.feed.name}」的过滤规则保存好啦！之后发新文按这条来~`, 5000);
+    },
+    onError: (err) => {
+      say('angry', err instanceof ApiError ? err.message : '保存失败', 6000);
+    },
+  });
+
+  const insertIntoActive = (snippet: string) => {
+    const target =
+      activeField === 'filter_expr'
+        ? filterRef.current
+        : activeField === 'title_expr'
+          ? titleRef.current
+          : descRef.current;
+    if (target) {
+      target.insertAtCursor(snippet);
+    } else if (activeField === 'filter_expr') {
+      setFilterExpr((prev) => (prev ? `${prev} ${snippet}` : snippet));
+    }
+  };
+
+  const applyFilterPreset = (preset: (typeof CTF_FILTER_PRESETS)[number]) => {
+    setFilterExpr(preset.filter_expr);
+    say('happy', `已填入「${preset.label}」，点右边「预览效果」验证一下吧~`, 4000);
+  };
+
+  const renderIssuePills = (field: 'filter_expr' | 'title_expr' | 'description_expr') => {
+    const list = issuesByField[field] ?? [];
+    if (list.length === 0) return null;
+    return (
+      <div className="space-y-1 mt-2">
+        {list.map((iss, i) => (
+          <div
+            key={i}
+            className={`text-xs rounded-xl px-3 py-1.5 border flex items-start gap-1.5 ${
+              iss.severity === 'error'
+                ? 'bg-adzuki-soft border-adzuki text-[#8F2F36]'
+                : 'bg-butter-soft border-[#DDA83B] text-[#7A540E]'
+            }`}
+          >
+            {iss.severity === 'error' ? (
+              <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            )}
+            <span>
+              第 {iss.line} 行第 {iss.column} 列：{iss.message}
+            </span>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Top toolbar */}
+      <section className="comic-card bg-paper p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          <h1 className="font-display font-bold text-2xl text-cocoa flex items-center gap-2">
+            <Filter className="w-6 h-6 text-[#C48512]" />
+            <span>过滤规则</span>
+          </h1>
+          <p className="text-xs sm:text-sm text-latte mt-0.5">
+            不想把生活随笔发到战队群？在这里设置筛选条件，再用自己博客最近的文章预览效果。
+          </p>
+        </div>
+
+        <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 shrink-0">
+          <select
+            className="comic-input text-sm w-52"
+            value={selectedFeedId ?? ''}
+            onChange={(e) => {
+              const id = e.target.value ? Number(e.target.value) : null;
+              setSelectedFeedId(id);
+              if (id) {
+                setSearchParams({ feedId: String(id) });
+              } else {
+                setSearchParams({});
+              }
+            }}
+            aria-label="选择要设置规则的博客"
+          >
+            <option value="">自由测试（不绑定博客）</option>
+            {feeds.map((f) => (
+              <option key={f.id} value={f.id}>
+                博客：{f.name}
+              </option>
+            ))}
+          </select>
+
+          <ComicButton variant="secondary" onClick={() => setShowRefDrawer((v) => !v)}>
+            <BookOpen className="w-4 h-4" />
+            <span>{showRefDrawer ? '收起参考' : '写法参考'}</span>
+          </ComicButton>
+
+          {selectedFeedId && (
+            <ComicButton
+              variant="primary"
+              disabled={!validationValid || saveToFeedMutation.isPending}
+              onClick={() => saveToFeedMutation.mutate()}
+            >
+              <Save className="w-4 h-4" />
+              <span>{saveToFeedMutation.isPending ? '保存中…' : '保存规则'}</span>
+            </ComicButton>
+          )}
+        </div>
+      </section>
+
+      {/* Quick CTF & Life-filter presets */}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-bold text-latte">常用模板：</span>
+        {CTF_FILTER_PRESETS.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            onClick={() => applyFilterPreset(preset)}
+            className="px-3 py-1 rounded-full border-2 border-cocoa bg-butter-soft/75 hover:bg-butter text-xs font-semibold text-cocoa transition-colors cursor-pointer"
+            title={preset.shortDesc}
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Main 2-column workspace: rules (left) + live preview (right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Left column: Filter rule + optional display styling */}
+        <div className="lg:col-span-7 space-y-4">
+          {/* Primary Card: Filter rule */}
+          <div
+            onClick={() => setActiveField('filter_expr')}
+            className={`comic-card p-5 bg-paper transition-colors ${
+              activeField === 'filter_expr' ? 'ring-2 ring-adzuki/60' : ''
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2">
+                <StampBadge tone="adzuki">筛选条件</StampBadge>
+                <span className="font-display font-bold text-base">哪些文章要推送到群里？</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setFilterExpr('not has_tag("生活") and not has_tag("日常")')}
+                  className="text-[11px] px-2.5 py-0.5 rounded-full bg-warm hover:bg-adzuki-soft border border-latte-light cursor-pointer"
+                >
+                  + 排除生活标签
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilterExpr('not icontains(title, "日常")')}
+                  className="text-[11px] px-2.5 py-0.5 rounded-full bg-warm hover:bg-adzuki-soft border border-latte-light cursor-pointer"
+                >
+                  + 排除标题含「日常」
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFilterExpr('has_tag("CTF") or icontains(title, "writeup")')
+                  }
+                  className="text-[11px] px-2.5 py-0.5 rounded-full bg-warm hover:bg-adzuki-soft border border-latte-light cursor-pointer"
+                >
+                  + 只推 CTF / Writeup
+                </button>
+              </div>
+            </div>
+            <p className="text-xs text-latte mb-2.5 leading-relaxed">
+              留空表示所有新文章都会发到群里；填好条件后，只有满足条件的文章才会推送，生活日常等会被安静跳过。
+            </p>
+            <DslEditor
+              value={filterExpr}
+              onChange={setFilterExpr}
+              reference={dslRef}
+              issues={issuesByField.filter_expr}
+              editorRef={filterRef}
+              placeholder='留空默认全部推送，例如：not has_tag("生活") and not icontains(title, "日常")'
+            />
+            {renderIssuePills('filter_expr')}
+          </div>
+
+          {/* Secondary Collapsible Section: Optional group message styling */}
+          <div className="comic-card bg-paper p-4 space-y-3">
+            <button
+              type="button"
+              onClick={() => setShowStyleSection((v) => !v)}
+              className="w-full flex items-center justify-between text-left cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal className="w-4 h-4 text-latte" />
+                <span className="font-display font-bold text-sm text-cocoa">
+                  进阶：自定义群消息标题与简介（选填）
+                </span>
+                {(titleExpr.trim() || descExpr.trim()) && (
+                  <StampBadge tone="butter">已自定义</StampBadge>
+                )}
+              </div>
+              <span className="text-xs text-latte">{showStyleSection ? '收起' : '展开'}</span>
+            </button>
+
+            {showStyleSection && (
+              <div className="space-y-4 pt-3 border-t-2 border-dashed border-warm">
+                {/* Title customization */}
+                <div
+                  onClick={() => setActiveField('title_expr')}
+                  className={`rounded-2xl p-3.5 border border-latte-light/80 bg-cream/50 ${
+                    activeField === 'title_expr' ? 'ring-2 ring-adzuki/50' : ''
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                    <span className="text-xs font-bold text-cocoa">自定义推送标题</span>
+                    <button
+                      type="button"
+                      onClick={() => setTitleExpr('`[${feed.title}] ${trim(title)}`')}
+                      className="text-[11px] px-2 py-0.5 rounded-full bg-paper hover:bg-butter-soft border border-latte-light cursor-pointer"
+                    >
+                      + 加上博客名前缀
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-latte mb-2">留空则直接使用文章原标题。</p>
+                  <DslEditor
+                    value={titleExpr}
+                    onChange={setTitleExpr}
+                    reference={dslRef}
+                    issues={issuesByField.title_expr}
+                    editorRef={titleRef}
+                    placeholder='留空使用原标题，例如：`[${feed.title}] ${title}`'
+                  />
+                  {renderIssuePills('title_expr')}
+                </div>
+
+                {/* Description customization */}
+                <div
+                  onClick={() => setActiveField('description_expr')}
+                  className={`rounded-2xl p-3.5 border border-latte-light/80 bg-cream/50 ${
+                    activeField === 'description_expr' ? 'ring-2 ring-adzuki/50' : ''
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                    <span className="text-xs font-bold text-cocoa">自定义推送简介</span>
+                    <div className="flex flex-wrap gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setDescExpr('truncate(plain_content, 160)')}
+                        className="text-[11px] px-2 py-0.5 rounded-full bg-paper hover:bg-matcha-soft border border-latte-light cursor-pointer"
+                      >
+                        + 截取前 160 字
+                      </button>
+                      {hasSummaryPreset && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDescExpr('llm_abstract(try_fetch_article() ?? plain_content)')
+                          }
+                          className="text-[11px] px-2 py-0.5 rounded-full bg-paper hover:bg-matcha-soft border border-latte-light cursor-pointer"
+                        >
+                          + 自动生成文章摘要
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-latte mb-2">
+                    留空则使用文章自带的简介片段。
+                  </p>
+                  <DslEditor
+                    value={descExpr}
+                    onChange={setDescExpr}
+                    reference={dslRef}
+                    issues={issuesByField.description_expr}
+                    editorRef={descRef}
+                    placeholder="留空使用默认简介，例如：truncate(plain_content, 160)"
+                  />
+                  {renderIssuePills('description_expr')}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right column: Live preview */}
+        <div className="lg:col-span-5 space-y-4">
+          <div className="comic-card bg-paper p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display font-bold text-lg flex items-center gap-2">
+                <FlaskConical className="w-5 h-5 text-adzuki" />
+                <span>效果预览</span>
+              </h2>
+              <StampBadge tone={validationValid ? 'matcha' : 'rain'}>
+                {validationValid ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>规则可用</span>
+                  </>
+                ) : (
+                  <>
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>规则有误</span>
+                  </>
+                )}
+              </StampBadge>
+            </div>
+
+            {/* Source selector */}
+            <div className="flex flex-wrap gap-1.5">
+              {selectedFeedId && (
+                <button
+                  type="button"
+                  onClick={() => setPreviewSource('feed')}
+                  className={`px-3 py-1 rounded-full text-xs border-2 cursor-pointer ${
+                    previewSource === 'feed'
+                      ? 'bg-adzuki-soft border-cocoa font-bold text-cocoa'
+                      : 'bg-warm border-transparent text-latte hover:text-cocoa'
+                  }`}
+                >
+                  用当前博客最新文章
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setPreviewSource('sample')}
+                className={`px-3 py-1 rounded-full text-xs border-2 cursor-pointer ${
+                  previewSource === 'sample'
+                    ? 'bg-adzuki-soft border-cocoa font-bold text-cocoa'
+                    : 'bg-warm border-transparent text-latte hover:text-cocoa'
+                }`}
+              >
+                用示例文章试跑
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewSource('url')}
+                className={`px-3 py-1 rounded-full text-xs border-2 cursor-pointer ${
+                  previewSource === 'url'
+                    ? 'bg-adzuki-soft border-cocoa font-bold text-cocoa'
+                    : 'bg-warm border-transparent text-latte hover:text-cocoa'
+                }`}
+              >
+                用任意 RSS 地址
+              </button>
+            </div>
+
+            {previewSource === 'url' && (
+              <input
+                type="url"
+                value={customFeedUrl}
+                onChange={(e) => setCustomFeedUrl(e.target.value)}
+                placeholder="https://yourname.github.io/atom.xml"
+                className="comic-input w-full text-xs font-mono"
+              />
+            )}
+
+            {previewSource === 'sample' && (
+              <div className="space-y-2.5 rounded-2xl bg-warm/60 border border-latte-light/80 p-3.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-bold text-latte">快速填入：</span>
+                  <button
+                    type="button"
+                    onClick={() => setSamplePost(SAMPLE_CTF_POST)}
+                    className="px-2.5 py-0.5 rounded-full text-[11px] border border-cocoa bg-matcha-soft/80 hover:bg-matcha-soft text-cocoa font-semibold cursor-pointer"
+                  >
+                    CTF Writeup 示例
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSamplePost(SAMPLE_LIFE_POST)}
+                    className="px-2.5 py-0.5 rounded-full text-[11px] border border-cocoa bg-butter-soft/80 hover:bg-butter text-cocoa font-semibold cursor-pointer"
+                  >
+                    生活日常示例
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-latte mb-1">文章标题</label>
+                  <input
+                    className="comic-input w-full text-xs"
+                    value={samplePost.title}
+                    onChange={(e) => setSamplePost({ ...samplePost, title: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-latte mb-1">
+                    文章标签（用逗号分隔）
+                  </label>
+                  <input
+                    className="comic-input w-full text-xs"
+                    value={samplePost.tagsText}
+                    onChange={(e) => setSamplePost({ ...samplePost, tagsText: e.target.value })}
+                    placeholder="例如：生活, 日常 或 CTF, Web"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-latte mb-1">文章简介</label>
+                  <textarea
+                    rows={2}
+                    className="comic-input w-full text-xs"
+                    value={samplePost.summary}
+                    onChange={(e) => setSamplePost({ ...samplePost, summary: e.target.value })}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {previewSource !== 'sample' ? (
+                <div className="flex items-center gap-2 text-xs text-latte">
+                  <span>测试最近</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={maxItems}
+                    onChange={(e) => setMaxItems(Math.max(1, Math.min(10, Number(e.target.value) || 5)))}
+                    className="comic-input w-14 py-1 px-2 text-center text-xs font-mono"
+                  />
+                  <span>篇文章</span>
+                </div>
+              ) : (
+                <span className="text-xs text-latte">改完标题或标签就能马上测试</span>
+              )}
+
+              <ComicButton
+                variant="primary"
+                size="sm"
+                disabled={!validationValid || previewMutation.isPending}
+                onClick={() => previewMutation.mutate()}
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>{previewMutation.isPending ? '测试中…' : '预览效果'}</span>
+              </ComicButton>
+            </div>
+
+            {usesSummaryFn && (
+              <div className="pt-1">
+                <PawSwitch
+                  checked={fastPreview}
+                  onCheckedChange={setFastPreview}
+                  label="快速预览模式"
+                  description="开启后只检查过滤条件与格式，暂不生成完整摘要"
+                />
+              </div>
+            )}
+
+            {previewError && (
+              <div className="p-3 rounded-xl bg-adzuki-soft border-2 border-adzuki text-xs text-[#8F2F36]">
+                {previewError}
+              </div>
+            )}
+
+            {/* Preview result cards */}
+            {previewResults.length > 0 && (
+              <div className="space-y-3 pt-2 border-t-2 border-dashed border-warm">
+                {previewResults.map((item, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-2xl border-2 border-cocoa bg-cream/70 p-3.5 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="font-semibold text-xs text-cocoa truncate" title={item.article_title}>
+                        {item.article_title || '(无标题)'}
+                      </div>
+                      {!item.ok ? (
+                        <StampBadge tone="rain">规则报错</StampBadge>
+                      ) : item.matched ? (
+                        <StampBadge tone="matcha">会推到群里</StampBadge>
+                      ) : (
+                        <StampBadge tone="warm">已过滤，不推群</StampBadge>
+                      )}
+                    </div>
+
+                    {!item.ok ? (
+                      <div className="text-xs text-[#8F2F36] bg-adzuki-soft rounded-xl p-2">
+                        {item.error}
+                      </div>
+                    ) : item.matched ? (
+                      <div className="space-y-1.5">
+                        {item.title && item.title !== item.article_title && (
+                          <div className="font-bold text-xs text-cocoa">群消息标题：{item.title}</div>
+                        )}
+                        {item.description && (
+                          <div className="text-xs text-cocoa/90 whitespace-pre-wrap bg-paper rounded-xl p-2.5 border border-latte-light/70">
+                            {item.description}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="text-xs text-latte">
+                        这篇文章不会发到战队群，放心写日常吧~
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Collapsible User-Friendly Reference Sheet */}
+      {showRefDrawer && (
+        <section className="comic-card bg-paper p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display font-bold text-lg flex items-center gap-2">
+              <PawPrintIcon className="w-5 h-5 text-adzuki" />
+              <span>过滤写法小抄（点击即可插入输入框）</span>
+            </h2>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-bold text-latte">常用文章信息：</div>
+            <div className="flex flex-wrap gap-2">
+              {VARIABLE_DESCRIPTIONS.map((v) => (
+                <button
+                  key={v.token}
+                  type="button"
+                  onClick={() => insertIntoActive(v.token)}
+                  className="px-3 py-1 rounded-full bg-warm hover:bg-adzuki-soft border border-latte-light text-xs text-cocoa cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <code className="font-mono font-semibold">{v.token}</code>
+                  <span className="text-latte">{v.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-bold text-latte">常用条件写法：</div>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {COMMON_SNIPPETS.map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => insertIntoActive(item.code)}
+                  className="text-left p-3 rounded-2xl border border-latte-light bg-cream/70 hover:border-cocoa hover:bg-warm transition-colors cursor-pointer"
+                >
+                  <div className="font-bold text-xs text-cocoa">{item.label}</div>
+                  <div className="text-xs text-latte mt-0.5">{item.desc}</div>
+                  <div className="font-mono text-[11px] text-[#2C6B44] mt-1.5 bg-paper px-2 py-0.5 rounded border border-latte-light/60 truncate">
+                    {item.code}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+};

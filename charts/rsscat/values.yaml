@@ -1,0 +1,179 @@
+# rsscat uses SQLite (WAL mode) on a single ReadWriteOnce PVC.
+# Keep replicaCount at 1 with the Recreate deployment strategy.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/chunzhennn/rsscat
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: rsscat.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: rsscat-tls
+  #    hosts:
+  #      - rsscat.example.com
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 1000m
+    memory: 512Mi
+
+persistence:
+  enabled: true
+  # Use an existing PersistentVolumeClaim instead of creating a new one.
+  existingClaim: ""
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+  annotations: {}
+
+timezone: Asia/Shanghai
+
+# Additional non-secret environment variables passed to the rsscat container.
+extraEnv: []
+
+# Sensitive values injected as environment variables into the container.
+# Referenced from config.toml via ${SESSION_SECRET}, ${OAUTH_CLIENT_SECRET}, etc.
+secrets:
+  # If set, the chart mounts all keys from this existing Secret via envFrom
+  # and does not create a Secret resource.
+  existingSecret: ""
+  # Must be at least 32 characters when creating a chart-managed Secret.
+  sessionSecret: ""
+  oauthClientSecret: ""
+  # Additional secret key-value pairs exposed as env vars (e.g. OPENROUTER_API_KEY).
+  extraEnv: {}
+    # OPENROUTER_API_KEY: "sk-or-..."
+
+# Application configuration rendered to /config/config.toml.
+config:
+  # Escape hatch: when non-empty, this verbatim TOML string is mounted as
+  # /config/config.toml instead of rendering the structured fields below.
+  rawToml: ""
+
+  server:
+    bind: "0.0.0.0"
+    port: 8080
+    publicBaseUrl: "https://rsscat.example.com"
+    workerThreads: 4
+    trustProxyHeaders: true
+    databasePath: "/data/rsscat.db"
+    staticDir: "/app/web/dist"
+    sessionTtlHours: 168
+    postLoginRedirectUrl: "/"
+    allowedCorsOrigins: []
+    logLevel: "info"
+
+  security:
+    # Add cluster CIDRs (e.g. "10.0.0.0/8", "172.16.0.0/12") when pushing to
+    # an in-cluster QQ Bot or private webhook service.
+    allowPrivateWebhookCidrs: []
+    allowPrivateFeedCidrs: []
+    minPollIntervalSeconds: 300
+    maxPollIntervalSeconds: 604800
+    defaultPollIntervalSeconds: 1800
+    maxFeedsPerUser: 200
+    maxWebhooksPerUser: 50
+    maxArticlesPerPoll: 25
+    deliveryRetentionDays: 30
+
+  oauth:
+    providerType: "oidc"
+    issuerUrl: "https://auth.example.com/application/o/rsscat/"
+    authorizationEndpoint: ""
+    tokenEndpoint: ""
+    userinfoEndpoint: ""
+    jwksUri: ""
+    endSessionEndpoint: ""
+    clientId: "rsscat"
+    scopes:
+      - openid
+      - profile
+      - email
+    adminEmails: []
+    adminSubjects: []
+    adminClaim: "groups"
+    adminClaimValues:
+      - rsscat-admins
+    subjectField: ""
+    emailField: ""
+    nameField: ""
+    avatarField: ""
+
+  llm:
+    defaultAbstractPreset: ""
+    maxConcurrentRequests: 8
+    maxCallsPerUserPerHour: 120
+    maxCallsPerArticle: 3
+    # Example provider & preset configuration:
+    # providers:
+    #   openrouter:
+    #     protocol: openai_chat
+    #     baseUrl: https://openrouter.ai/api/v1
+    #     apiKey: "${OPENROUTER_API_KEY:-}"
+    #     timeoutMs: 60000
+    #     maxRetries: 2
+    # presets:
+    #   zh_brief:
+    #     provider: openrouter
+    #     model: google/gemma-3-12b-it
+    #     mode: text
+    #     description: "Concise Chinese summary (up to 3 sentences)"
+    #     maxTokens: 300
+    #     temperature: 0.2
+    #     maxInputChars: 16000
+    #     systemPrompt: |
+    #       用简洁的中文在 3 句话以内总结文章核心内容，仅输出摘要正文。
+    providers: {}
+    presets: {}
+
+terminationGracePeriodSeconds: 30
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

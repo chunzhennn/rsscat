@@ -1,0 +1,19 @@
+rsscat has been deployed!
+
+1. Access the application:
+{{- if .Values.ingress.enabled }}
+{{- range $host := .Values.ingress.hosts }}
+  {{- range .paths }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}{{ .path }}
+  {{- end }}
+{{- end }}
+{{- else }}
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "rsscat.fullname" . }} 8080:{{ .Values.service.port }}
+  Then open http://127.0.0.1:8080
+{{- end }}
+
+2. Register this OAuth/OIDC redirect URI in your identity provider:
+   {{ .Values.config.server.publicBaseUrl | trimSuffix "/" }}/api/v1/auth/callback
+
+3. Health check endpoint:
+   /healthz

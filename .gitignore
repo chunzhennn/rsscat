@@ -1,0 +1,11 @@
+build/
+data/
+*.db
+*.db-shm
+*.db-wal
+config.toml
+.env
+compile_commands.json
+web/node_modules/
+web/dist/
+*.tsbuildinfo

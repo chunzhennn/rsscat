@@ -1,0 +1,140 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rsscat.fullname" . }}-config
+  labels:
+    {{- include "rsscat.labels" . | nindent 4 }}
+data:
+  config.toml: |
+{{- if .Values.config.rawToml }}
+{{- .Values.config.rawToml | nindent 4 }}
+{{- else }}
+    [server]
+    bind = {{ .Values.config.server.bind | quote }}
+    port = {{ .Values.config.server.port }}
+    public_base_url = {{ .Values.config.server.publicBaseUrl | quote }}
+    worker_threads = {{ .Values.config.server.workerThreads }}
+    trust_proxy_headers = {{ .Values.config.server.trustProxyHeaders }}
+    database_path = {{ .Values.config.server.databasePath | quote }}
+    static_dir = {{ .Values.config.server.staticDir | quote }}
+    session_ttl_hours = {{ .Values.config.server.sessionTtlHours }}
+    post_login_redirect_url = {{ .Values.config.server.postLoginRedirectUrl | quote }}
+    allowed_cors_origins = {{ include "rsscat.tomlStringArray" .Values.config.server.allowedCorsOrigins }}
+    log_level = {{ .Values.config.server.logLevel | quote }}
+
+    [security]
+    session_secret = "${SESSION_SECRET}"
+    allow_private_webhook_cidrs = {{ include "rsscat.tomlStringArray" .Values.config.security.allowPrivateWebhookCidrs }}
+    allow_private_feed_cidrs = {{ include "rsscat.tomlStringArray" .Values.config.security.allowPrivateFeedCidrs }}
+    min_poll_interval_seconds = {{ .Values.config.security.minPollIntervalSeconds }}
+    max_poll_interval_seconds = {{ .Values.config.security.maxPollIntervalSeconds }}
+    default_poll_interval_seconds = {{ .Values.config.security.defaultPollIntervalSeconds }}
+    max_feeds_per_user = {{ .Values.config.security.maxFeedsPerUser }}
+    max_webhooks_per_user = {{ .Values.config.security.maxWebhooksPerUser }}
+    max_articles_per_poll = {{ .Values.config.security.maxArticlesPerPoll }}
+    delivery_retention_days = {{ .Values.config.security.deliveryRetentionDays }}
+
+    [oauth]
+    provider_type = {{ .Values.config.oauth.providerType | quote }}
+    {{- if .Values.config.oauth.issuerUrl }}
+    issuer_url = {{ .Values.config.oauth.issuerUrl | quote }}
+    {{- end }}
+    {{- if .Values.config.oauth.authorizationEndpoint }}
+    authorization_endpoint = {{ .Values.config.oauth.authorizationEndpoint | quote }}
+    {{- end }}
+    {{- if .Values.config.oauth.tokenEndpoint }}
+    token_endpoint = {{ .Values.config.oauth.tokenEndpoint | quote }}
+    {{- end }}
+    {{- if .Values.config.oauth.userinfoEndpoint }}
+    userinfo_endpoint = {{ .Values.config.oauth.userinfoEndpoint | quote }}
+    {{- end }}
+    {{- if .Values.config.oauth.jwksUri }}
+    jwks_uri = {{ .Values.config.oauth.jwksUri | quote }}
+    {{- end }}
+    {{- if .Values.config.oauth.endSessionEndpoint }}
+    end_session_endpoint = {{ .Values.config.oauth.endSessionEndpoint | quote }}
+    {{- end }}
+    client_id = {{ .Values.config.oauth.clientId | quote }}
+    client_secret = "${OAUTH_CLIENT_SECRET:-}"
+    scopes = {{ include "rsscat.tomlStringArray" .Values.config.oauth.scopes }}
+    admin_emails = {{ include "rsscat.tomlStringArray" .Values.config.oauth.adminEmails }}
+    admin_subjects = {{ include "rsscat.tomlStringArray" .Values.config.oauth.adminSubjects }}
+    {{- if .Values.config.oauth.adminClaim }}
+    admin_claim = {{ .Values.config.oauth.adminClaim | quote }}
+    {{- end }}
+    admin_claim_values = {{ include "rsscat.tomlStringArray" .Values.config.oauth.adminClaimValues }}
+    {{- if .Values.config.oauth.subjectField }}
+    subject_field = {{ .Values.config.oauth.subjectField | quote }}
+    {{- end }}
+    {{- if .Values.config.oauth.emailField }}
+    email_field = {{ .Values.config.oauth.emailField | quote }}
+    {{- end }}
+    {{- if .Values.config.oauth.nameField }}
+    name_field = {{ .Values.config.oauth.nameField | quote }}
+    {{- end }}
+    {{- if .Values.config.oauth.avatarField }}
+    avatar_field = {{ .Values.config.oauth.avatarField | quote }}
+    {{- end }}
+
+    [llm]
+    {{- if .Values.config.llm.defaultAbstractPreset }}
+    default_abstract_preset = {{ .Values.config.llm.defaultAbstractPreset | quote }}
+    {{- end }}
+    max_concurrent_requests = {{ .Values.config.llm.maxConcurrentRequests }}
+    max_calls_per_user_per_hour = {{ .Values.config.llm.maxCallsPerUserPerHour }}
+    max_calls_per_article = {{ .Values.config.llm.maxCallsPerArticle }}
+    {{- range $name, $p := .Values.config.llm.providers }}
+
+    [llm.providers.{{ $name }}]
+    protocol = {{ default "openai_chat" $p.protocol | quote }}
+    base_url = {{ $p.baseUrl | quote }}
+    api_key = {{ default "" $p.apiKey | quote }}
+    {{- if $p.timeoutMs }}
+    timeout_ms = {{ $p.timeoutMs }}
+    {{- end }}
+    {{- if ne $p.maxRetries nil }}
+    max_retries = {{ $p.maxRetries }}
+    {{- end }}
+    {{- if $p.chatPreferMaxCompletionTokens }}
+    chat_prefer_max_completion_tokens = {{ $p.chatPreferMaxCompletionTokens }}
+    {{- end }}
+    {{- if $p.openrouterExtensions }}
+    openrouter_extensions = {{ $p.openrouterExtensions }}
+    {{- end }}
+    {{- if $p.extraHeaders }}
+
+    [llm.providers.{{ $name }}.extra_headers]
+    {{- range $hk, $hv := $p.extraHeaders }}
+    {{ $hk | quote }} = {{ $hv | quote }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- range $name, $pr := .Values.config.llm.presets }}
+
+    [llm.presets.{{ $name }}]
+    provider = {{ $pr.provider | quote }}
+    model = {{ $pr.model | quote }}
+    mode = {{ default "text" $pr.mode | quote }}
+    {{- if $pr.description }}
+    description = {{ $pr.description | quote }}
+    {{- end }}
+    {{- if $pr.maxTokens }}
+    max_tokens = {{ $pr.maxTokens }}
+    {{- end }}
+    {{- if ne $pr.temperature nil }}
+    temperature = {{ $pr.temperature }}
+    {{- end }}
+    {{- if $pr.reasoningEffort }}
+    reasoning_effort = {{ $pr.reasoningEffort | quote }}
+    {{- end }}
+    {{- if $pr.maxInputChars }}
+    max_input_chars = {{ $pr.maxInputChars }}
+    {{- end }}
+    {{- if $pr.systemPrompt }}
+    system_prompt = {{ $pr.systemPrompt | quote }}
+    {{- end }}
+    {{- if $pr.userPromptTemplate }}
+    user_prompt_template = {{ $pr.userPromptTemplate | quote }}
+    {{- end }}
+    {{- end }}
+{{- end }}

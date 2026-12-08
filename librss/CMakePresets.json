@@ -1,0 +1,90 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++-16",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "GCC-16 C++26 Debug",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "LIBRSS_BUILD_TESTS": "ON",
+        "LIBRSS_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "GCC-16 C++26 Release",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LIBRSS_BUILD_TESTS": "ON",
+        "LIBRSS_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "asan-ubsan",
+      "displayName": "GCC-16 C++26 ASan + UBSan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "LIBRSS_ENABLE_SANITIZERS": "ON",
+        "LIBRSS_BUILD_TESTS": "ON",
+        "LIBRSS_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "modules",
+      "displayName": "GCC-16 C++26 with C++ Module",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "LIBRSS_BUILD_MODULE": "ON",
+        "LIBRSS_BUILD_TESTS": "ON",
+        "LIBRSS_BUILD_EXAMPLES": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "asan-ubsan", "configurePreset": "asan-ubsan" },
+    { "name": "modules", "configurePreset": "modules" }
+  ],
+  "testPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "asan-ubsan",
+      "configurePreset": "asan-ubsan",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "modules",
+      "configurePreset": "modules",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

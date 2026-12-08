@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+     xmlns:atom="http://www.w3.org/2005/Atom"
+     xmlns:content="http://purl.org/rss/1.0/modules/content/"
+     xmlns:dc="http://purl.org/dc/elements/1.1/"
+     xmlns:media="http://search.yahoo.com/mrss/"
+     xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+     xmlns:custom="https://example.org/ns/custom">
+  <channel>
+    <title>Modern C++ Weekly</title>
+    <link>https://cpp.example.com/</link>
+    <description>News &amp; insights on C++26</description>
+    <atom:link href="https://cpp.example.com/feed.xml" rel="self" type="application/rss+xml"/>
+    <language>en-us</language>
+    <copyright>Copyright 2026 Cpp Example</copyright>
+    <managingEditor>editor@example.com (Jane Editor)</managingEditor>
+    <generator>librss-test-gen</generator>
+    <lastBuildDate>Wed, 02 Dec 2026 12:00:00 GMT</lastBuildDate>
+    <ttl>30</ttl>
+    <category domain="https://cpp.example.com/topics">C++</category>
+    <image>
+      <url>/assets/logo.png</url>
+      <title>Cpp Logo</title>
+      <link>https://cpp.example.com/</link>
+      <width>128</width>
+      <height>64</height>
+    </image>
+    <custom:tier priority="high">featured</custom:tier>
+
+    <item>
+      <title>GCC 16 &amp; C++26 Highlights</title>
+      <link>/posts/gcc16-cpp26</link>
+      <description>&lt;p&gt;Short summary with &lt;b&gt;HTML&lt;/b&gt;.&lt;/p&gt;</description>
+      <content:encoded><![CDATA[<article><h1>Full Post</h1><p>Raw < & > inside CDATA</p></article>]]></content:encoded>
+      <guid isPermaLink="true">https://cpp.example.com/posts/gcc16-cpp26</guid>
+      <pubDate>Tue, 01 Dec 2026 18:30:00 +0800</pubDate>
+      <dc:creator>Alice Dev</dc:creator>
+      <category domain="https://cpp.example.com/tags">compilers</category>
+      <comments>/posts/gcc16-cpp26#comments</comments>
+      <enclosure url="https://cdn.example.com/ep1.mp3" length="1234567" type="audio/mpeg"/>
+      <itunes:duration>01:02:03</itunes:duration>
+      <media:content url="https://cdn.example.com/cover.jpg" type="image/jpeg" medium="image" width="800" height="600">
+        <media:title>Cover Image</media:title>
+        <media:thumbnail url="/thumbs/cover-sm.jpg" width="160" height="120"/>
+      </media:content>
+      <source url="https://upstream.example.com/rss">Upstream News</source>
+      <custom:score>98</custom:score>
+    </item>
+
+    <item>
+      <title>Zero-Dependency Parsing</title>
+      <link>https://cpp.example.com/posts/zero-dep</link>
+      <description>Plain summary text.</description>
+      <guid isPermaLink="false">post-zero-dep-002</guid>
+      <pubDate>Mon, 30 Nov 2026 09:15:00 -0500</pubDate>
+      <author>bob@example.com (Bob Builder)</author>
+      <media:group>
+        <media:title>Demo Video</media:title>
+        <media:description>Walkthrough clip</media:description>
+        <media:content url="https://cdn.example.com/demo.mp4" type="video/mp4" medium="video" duration="95"/>
+        <media:thumbnail url="https://cdn.example.com/demo.jpg" width="320" height="180"/>
+      </media:group>
+    </item>
+  </channel>
+</rss>

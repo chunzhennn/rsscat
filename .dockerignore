@@ -1,0 +1,17 @@
+.git
+.github
+.gitignore
+build
+librss/build
+web/node_modules
+web/dist
+charts
+data
+*.db
+*.db-shm
+*.db-wal
+config.toml
+.env
+compile_commands.json
+Dockerfile
+.dockerignore

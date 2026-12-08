@@ -1,0 +1,14 @@
+{
+  "welcome": "/mascot/welcome.png",
+  "idle": "/mascot/idle.png",
+  "happy": "/mascot/happy.png",
+  "sniff": "/mascot/sniff.png",
+  "think": "/mascot/think.png",
+  "angry": "/mascot/angry.png",
+  "wet": "/mascot/wet.png",
+  "empty": "/mascot/empty.png",
+  "love": "/mascot/love.png",
+  "avatar": "/mascot/avatar.png",
+  "curious": "/mascot/curious.png",
+  "ok": "/mascot/ok.png"
+}
