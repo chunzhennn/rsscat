@@ -391,10 +391,14 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
   r.add("POST", "/api/v1/auth/logout", [ctx](http::Request& req) -> asio::awaitable<http::Response> {
     auto auth = co_await require_auth(*ctx, req, true);
     if (!auth) co_return http::Response::error(auth.error());
-    auto clear_cookie = co_await ctx->oauth->logout(auth->raw_session_token);
-    if (!clear_cookie) co_return http::Response::error(clear_cookie.error());
-    auto resp = http::Response::json(200, {{"ok", true}});
-    resp.set_cookies.push_back(*clear_cookie);
+    auto end_session_url = co_await ctx->oauth->logout(auth->raw_session_token);
+    if (!end_session_url) co_return http::Response::error(end_session_url.error());
+    nlohmann::json payload = {{"ok", true}};
+    if (!end_session_url->empty()) {
+      payload["end_session_url"] = *end_session_url;
+    }
+    auto resp = http::Response::json(200, payload);
+    resp.set_cookies.push_back(ctx->oauth->make_clear_session_cookie());
     co_return resp;
   });
 

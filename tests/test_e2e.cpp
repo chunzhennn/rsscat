@@ -142,6 +142,7 @@ config::AppConfig make_e2e_config(const std::string& db_path) {
 
   cfg.oauth.provider_type = "oidc";
   cfg.oauth.issuer_url = "https://idp.e2e.test";
+  cfg.oauth.end_session_endpoint = "https://idp.e2e.test/end-session";
   cfg.oauth.client_id = "e2e-client";
   cfg.oauth.client_secret = "e2e-secret";
 
@@ -683,9 +684,16 @@ TEST(FullEndToEndPipelineAndIsolationTest, DiscoverPollDslLlmWebhookRetryAndRbac
     ASSERT_EQ(audits.status, 200);
     EXPECT_GE(nlohmann::json::parse(audits.body)["audit_logs"].size(), 2U);
 
-    // Alice logs out -> session immediately rejected
+    // Alice logs out -> cookie cleared, end_session_url returned in JSON, session rejected
     auto lo = api_call("POST", "/api/v1/auth/logout", &alice, nlohmann::json::object());
     EXPECT_EQ(lo.status, 200);
+    const auto lo_cookie = lo.header("set-cookie");
+    EXPECT_NE(lo_cookie.find("rsscat_session=;"), std::string::npos);
+    EXPECT_NE(lo_cookie.find("Max-Age=0"), std::string::npos);
+    EXPECT_EQ(lo_cookie.find("end-session"), std::string::npos);
+    const auto lo_json = nlohmann::json::parse(lo.body);
+    EXPECT_EQ(lo_json["ok"], true);
+    EXPECT_EQ(lo_json["end_session_url"], "https://idp.e2e.test/end-session");
     EXPECT_EQ(api_call("GET", "/api/v1/me", &alice).status, 401);
   }
 

@@ -178,6 +178,7 @@ TEST(OAuthServiceTest, FullOidcLoginPkceJwksAndCsrfFlow) {
                        {"token_endpoint", issuer + "/token"},
                        {"userinfo_endpoint", issuer + "/userinfo"},
                        {"jwks_uri", issuer + "/jwks"},
+                       {"end_session_endpoint", issuer + "/end-session"},
                    });
                  });
   idp_router.add("GET", "/jwks", [&](http::Request&) -> asio::awaitable<http::Response> {
@@ -275,8 +276,15 @@ TEST(OAuthServiceTest, FullOidcLoginPkceJwksAndCsrfFlow) {
             req.headers.emplace_back("X-CSRF-Token", (*auth_ctx)->csrf_token);
             EXPECT_TRUE(oauth.verify_csrf(req, **auth_ctx).has_value());
 
-            // Logout invalidates session
-            EXPECT_TRUE((co_await oauth.logout((*auth_ctx)->raw_session_token)).has_value());
+            // Logout invalidates session and returns discovered end_session_endpoint
+            auto end_session = co_await oauth.logout((*auth_ctx)->raw_session_token);
+            EXPECT_TRUE(end_session.has_value());
+            if (end_session) {
+              EXPECT_EQ(*end_session, issuer + "/end-session");
+            }
+            const auto clear_cookie = oauth.make_clear_session_cookie();
+            EXPECT_NE(clear_cookie.find("rsscat_session=;"), std::string::npos);
+            EXPECT_NE(clear_cookie.find("Max-Age=0"), std::string::npos);
             auto after_logout = co_await oauth.authenticate(req);
             EXPECT_TRUE(after_logout.has_value());
             EXPECT_FALSE(after_logout->has_value());

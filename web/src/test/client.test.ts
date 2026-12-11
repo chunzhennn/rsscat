@@ -83,4 +83,23 @@ describe('apiClient', () => {
     } satisfies Partial<ApiError>);
     expect(on401).toHaveBeenCalledTimes(1);
   });
+
+  it('clears csrf_token on logout even if backend returns 401 without firing unauthorized handler', async () => {
+    const on401 = vi.fn();
+    setUnauthorizedHandler(on401);
+    setCsrfToken('csrf-stale');
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { code: 'unauthorized', message: 'session already expired' },
+        }),
+        { status: 401, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+
+    await expect(api.logout()).rejects.toMatchObject({ status: 401 });
+    expect(getCsrfToken()).toBe('');
+    expect(on401).not.toHaveBeenCalled();
+  });
 });

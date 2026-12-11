@@ -2,11 +2,13 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { getCsrfToken } from '@/api/client';
 import { MascotProvider } from '@/mascot/MascotContext';
 import { FloatingMascot } from '@/mascot/FloatingMascot';
-import { AuthProvider } from '@/auth/AuthContext';
+import { AuthProvider, useAuth } from '@/auth/AuthContext';
+import { AppShell } from '@/components/AppShell';
 import { LoginPage } from '@/pages/LoginPage';
 import { FeedsPage } from '@/pages/FeedsPage';
 import { DslStudioPage } from '@/pages/DslStudioPage';
@@ -489,5 +491,139 @@ describe('Xiaodouni CTF Blog Bot UI', () => {
     await user.click(screen.getByRole('button', { name: /发送测试请求/ }));
     expect(await screen.findByText(/测试摘要输出：Rust 1.90/)).toBeInTheDocument();
     expect(screen.getByText(/调用成功 · 142ms/)).toBeInTheDocument();
+  });
+
+  it('logs out from /feeds and stays on /login without bouncing back to /feeds', async () => {
+    let loggedIn = true;
+    let feedsRequestsAfterLogout = 0;
+    let logoutCsrfHeader = '';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+
+      if (url.includes('/mascot/manifest.json')) return new Response('', { status: 404 });
+      if (url.includes('/api/v1/auth/logout') && method === 'POST') {
+        logoutCsrfHeader = headers['X-CSRF-Token'] ?? '';
+        loggedIn = false;
+        return new Response(
+          JSON.stringify({ ok: true, end_session_url: 'https://sso.example.com/logout' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (!loggedIn) {
+        if (url.includes('/api/v1/feeds')) feedsRequestsAfterLogout += 1;
+        return new Response(
+          JSON.stringify({ error: { code: 'unauthorized', message: 'authentication required' } }),
+          { status: 401, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/me')) {
+        return new Response(
+          JSON.stringify({
+            user: {
+              id: 1,
+              issuer: 'https://sso.example.com',
+              subject: 'alice',
+              email: 'alice@ctf.test',
+              display_name: 'Alice',
+              avatar_url: '',
+              role: 'user',
+              is_active: true,
+              created_at: 1700000000,
+              last_login_at: 1700000000,
+            },
+            csrf_token: 'csrf-logout-test',
+            limits: {
+              min_poll_interval_seconds: 60,
+              max_poll_interval_seconds: 86400,
+              default_poll_interval_seconds: 900,
+              max_feeds_per_user: 50,
+              max_webhooks_per_user: 10,
+              max_llm_calls_per_article: 3,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/channels')) {
+        return new Response(JSON.stringify({ channels: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/feeds')) {
+        return new Response(
+          JSON.stringify({
+            feeds: [
+              {
+                id: 10,
+                webhook_id: null,
+                name: 'Alice 的安全笔记',
+                feed_url: 'https://alice.example.com/atom.xml',
+                site_url: 'https://alice.example.com',
+                interval_seconds: 1800,
+                is_enabled: true,
+                skip_initial_items: true,
+                notify_on_update: false,
+                filter_expr: '',
+                title_expr: '',
+                description_expr: '',
+                is_seeded: true,
+                next_fetch_at: 1700001800,
+                last_fetch_at: 1700000000,
+                last_success_at: 1700000000,
+                last_error: '',
+                consecutive_failures: 0,
+                created_at: 1700000000,
+                updated_at: 1700000000,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const TestProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+      const { isAuthenticated, isLoading } = useAuth();
+      if (isLoading) return <div>loading</div>;
+      if (!isAuthenticated) return <Navigate to="/login" replace />;
+      return <>{children}</>;
+    };
+
+    const user = userEvent.setup();
+    renderWithProviders(
+      <Routes>
+        <Route path="/login" element={<LoginPage />} />
+        <Route
+          path="/"
+          element={
+            <TestProtectedRoute>
+              <AppShell />
+            </TestProtectedRoute>
+          }
+        >
+          <Route path="feeds" element={<FeedsPage />} />
+        </Route>
+      </Routes>,
+      ['/feeds'],
+    );
+
+    expect(await screen.findByText('Alice 的安全笔记')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '用户菜单' }));
+    await user.click(screen.getByRole('button', { name: /退出登录/ }));
+
+    expect(await screen.findByText('人，猫想看你的 blog。')).toBeInTheDocument();
+    expect(screen.queryByText('Alice 的安全笔记')).not.toBeInTheDocument();
+    expect(logoutCsrfHeader).toBe('csrf-logout-test');
+    expect(getCsrfToken()).toBe('');
+    expect(feedsRequestsAfterLogout).toBe(0);
   });
 });

@@ -517,8 +517,8 @@ asio::awaitable<Result<std::string>> OAuthService::logout(std::string_view raw_s
     auto r = co_await db_->exec([&](db::Repository& repo) { return repo.delete_session(hash); });
     if (!r) co_return std::unexpected(r.error());
   }
-  std::string end_session_url;
-  {
+  std::string end_session_url = cfg_.oauth.end_session_endpoint;
+  if (end_session_url.empty()) {
     std::lock_guard lock(cache_mu_);
     if (cached_meta_) {
       end_session_url = cached_meta_->end_session_endpoint;

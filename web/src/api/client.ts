@@ -113,9 +113,16 @@ export const api = {
     setCsrfToken(res.csrf_token);
     return res;
   },
-  async logout(): Promise<void> {
-    await apiRequest<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST', body: {} });
-    setCsrfToken('');
+  async logout(): Promise<{ ok: boolean; end_session_url?: string }> {
+    try {
+      return await apiRequest<{ ok: boolean; end_session_url?: string }>('/api/v1/auth/logout', {
+        method: 'POST',
+        body: {},
+        skipUnauthorizedRedirect: true,
+      });
+    } finally {
+      setCsrfToken('');
+    }
   },
   loginUrl(redirect = '/'): string {
     return `/api/v1/auth/login?redirect=${encodeURIComponent(redirect)}`;

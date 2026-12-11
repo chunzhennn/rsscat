@@ -41,9 +41,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const logout = async () => {
     try {
       await api.logout();
+    } catch {
+      // Clear local auth state even if the session was already expired or unreachable.
     } finally {
-      queryClient.clear();
+      await queryClient.cancelQueries();
       queryClient.setQueryData(['me'], null);
+      queryClient.removeQueries({
+        predicate: (q) => q.queryKey[0] !== 'me',
+      });
+      queryClient.getMutationCache().clear();
     }
   };
 
