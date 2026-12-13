@@ -178,6 +178,7 @@ describe('Xiaodouni CTF Blog Bot UI', () => {
     expect(await screen.findByText('Alice 的安全笔记')).toBeInTheDocument();
     expect(screen.getByText('已过滤生活日常')).toBeInTheDocument();
     expect(screen.getByText('已接入群推送：战队招新交流群')).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /全队博客与规则/ })).not.toBeInTheDocument();
 
     const input = screen.getByPlaceholderText(/粘贴你的博客主页或 RSS 地址/);
     await user.type(input, 'https://alice.ctf.blog');
@@ -625,5 +626,530 @@ describe('Xiaodouni CTF Blog Bot UI', () => {
     expect(logoutCsrfHeader).toBe('csrf-logout-test');
     expect(getCsrfToken()).toBe('');
     expect(feedsRequestsAfterLogout).toBe(0);
+  });
+
+  it('lets an admin manage their own blogs on FeedsPage and inspect all users and admins blogs & rules', async () => {
+    const ownFeeds = [
+      {
+        id: 101,
+        webhook_id: 2,
+        name: 'Captain 的内核笔记',
+        feed_url: 'https://captain.ctf.test/rss.xml',
+        site_url: 'https://captain.ctf.test',
+        interval_seconds: 1800,
+        is_enabled: true,
+        skip_initial_items: true,
+        notify_on_update: false,
+        filter_expr: 'has_tag("kernel")',
+        title_expr: '`[Kernel] ${title}`',
+        description_expr: '',
+        is_seeded: true,
+        next_fetch_at: 1700001800,
+        last_fetch_at: 1700000000,
+        last_success_at: 1700000000,
+        last_error: '',
+        consecutive_failures: 0,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+      },
+    ];
+
+    const teamFeeds = [
+      {
+        ...ownFeeds[0],
+        user_id: 1,
+        owner: {
+          id: 1,
+          display_name: 'Captain',
+          email: 'captain@ctf.test',
+          subject: 'admin1',
+          avatar_url: '',
+          role: 'admin',
+          is_active: true,
+        },
+        channel_name: '战队推送群',
+        is_shared_channel: true,
+      },
+      {
+        id: 102,
+        user_id: 2,
+        webhook_id: 2,
+        name: 'Alice 的 Web 笔记',
+        feed_url: 'https://alice.ctf.test/atom.xml',
+        site_url: 'https://alice.ctf.test',
+        interval_seconds: 900,
+        is_enabled: true,
+        skip_initial_items: true,
+        notify_on_update: false,
+        filter_expr: 'not has_tag("生活")',
+        title_expr: '`[Web] ${title}`',
+        description_expr: 'truncate(plain_content, 500)',
+        is_seeded: true,
+        next_fetch_at: 1700001800,
+        last_fetch_at: 1700000000,
+        last_success_at: 1700000000,
+        last_error: '',
+        consecutive_failures: 0,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+        owner: {
+          id: 2,
+          display_name: 'Alice',
+          email: 'alice@ctf.test',
+          subject: 'alice',
+          avatar_url: '',
+          role: 'user',
+          is_active: true,
+        },
+        channel_name: '战队推送群',
+        is_shared_channel: true,
+      },
+      {
+        id: 103,
+        user_id: 3,
+        webhook_id: null,
+        name: 'Vice 的密码学博客',
+        feed_url: 'https://vice.ctf.test/feed.xml',
+        site_url: 'https://vice.ctf.test',
+        interval_seconds: 3600,
+        is_enabled: true,
+        skip_initial_items: true,
+        notify_on_update: false,
+        filter_expr: 'icontains(title, "lattice")',
+        title_expr: '',
+        description_expr: '',
+        is_seeded: true,
+        next_fetch_at: 1700003600,
+        last_fetch_at: 1700000000,
+        last_success_at: 1700000000,
+        last_error: '',
+        consecutive_failures: 0,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+        owner: {
+          id: 3,
+          display_name: 'Vice',
+          email: 'vice@ctf.test',
+          subject: 'admin2',
+          avatar_url: '',
+          role: 'admin',
+          is_active: true,
+        },
+        channel_name: '',
+        is_shared_channel: false,
+      },
+    ];
+
+    let createdOwnFeedPayload: Record<string, unknown> | null = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url.includes('/mascot/manifest.json')) return new Response('', { status: 404 });
+      if (url.includes('/api/v1/me')) {
+        return new Response(
+          JSON.stringify({
+            user: {
+              id: 1,
+              issuer: 'https://sso.example.com',
+              subject: 'admin1',
+              email: 'captain@ctf.test',
+              display_name: 'Captain',
+              avatar_url: '',
+              role: 'admin',
+              is_active: true,
+              created_at: 1700000000,
+              last_login_at: 1700000000,
+            },
+            csrf_token: 'admin-csrf',
+            limits: {
+              min_poll_interval_seconds: 60,
+              max_poll_interval_seconds: 86400,
+              default_poll_interval_seconds: 900,
+              max_feeds_per_user: 50,
+              max_webhooks_per_user: 10,
+              max_llm_calls_per_article: 3,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/channels')) {
+        return new Response(
+          JSON.stringify({
+            channels: [{ id: 2, name: '战队推送群', is_default: true, is_enabled: true }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/admin/users')) {
+        return new Response(
+          JSON.stringify({
+            users: [
+              {
+                id: 1,
+                issuer: 'https://sso.example.com',
+                subject: 'admin1',
+                email: 'captain@ctf.test',
+                display_name: 'Captain',
+                avatar_url: '',
+                role: 'admin',
+                is_active: true,
+                created_at: 1700000000,
+                last_login_at: 1700000000,
+                feed_count: 1,
+                webhook_count: 1,
+                delivery_count: 0,
+                llm_calls_24h: 0,
+              },
+              {
+                id: 2,
+                issuer: 'https://sso.example.com',
+                subject: 'alice',
+                email: 'alice@ctf.test',
+                display_name: 'Alice',
+                avatar_url: '',
+                role: 'user',
+                is_active: true,
+                created_at: 1700000000,
+                last_login_at: 1700000000,
+                feed_count: 1,
+                webhook_count: 0,
+                delivery_count: 0,
+                llm_calls_24h: 0,
+              },
+              {
+                id: 3,
+                issuer: 'https://sso.example.com',
+                subject: 'admin2',
+                email: 'vice@ctf.test',
+                display_name: 'Vice',
+                avatar_url: '',
+                role: 'admin',
+                is_active: true,
+                created_at: 1700000000,
+                last_login_at: 1700000000,
+                feed_count: 1,
+                webhook_count: 0,
+                delivery_count: 0,
+                llm_calls_24h: 0,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/admin/feeds/102/articles')) {
+        return new Response(
+          JSON.stringify({
+            articles: [
+              {
+                id: 501,
+                feed_id: 102,
+                identity_key: 'ssrf-1',
+                article_url: 'https://alice.ctf.test/posts/ssrf',
+                raw_title: 'SSRF Bypass',
+                published_at: 1700000000,
+                matched: true,
+                rendered_title: '[Web] SSRF Bypass',
+                rendered_description: 'Summary of SSRF bypass',
+                eval_error: '',
+                first_seen_at: 1700000000,
+                last_seen_at: 1700000000,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/admin/feeds')) {
+        const parsed = new URL(url, 'http://localhost');
+        const uid = parsed.searchParams.get('user_id');
+        const filtered = uid ? teamFeeds.filter((f) => String(f.user_id) === uid) : teamFeeds;
+        return new Response(JSON.stringify({ feeds: filtered }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/feeds') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        createdOwnFeedPayload = body;
+        const created = {
+          ...ownFeeds[0],
+          id: 104,
+          name: String(body.name ?? ''),
+          feed_url: String(body.feed_url ?? ''),
+        };
+        ownFeeds.push(created);
+        return new Response(JSON.stringify({ feed: created, dsl_warnings: [] }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/feeds')) {
+        return new Response(JSON.stringify({ feeds: ownFeeds }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<FeedsPage />, ['/feeds']);
+
+    // Default tab is admin's own blogs ("我的博客") — does NOT mix other users' blogs
+    expect(await screen.findByText('Captain 的内核笔记')).toBeInTheDocument();
+    expect(screen.queryByText('Alice 的 Web 笔记')).not.toBeInTheDocument();
+
+    // Admin can add their own blog directly from FeedsPage
+    await user.click(screen.getByRole('button', { name: /直接填写 RSS/ }));
+    await user.type(screen.getByPlaceholderText(/Alice 的 CTF 笔记/), 'Captain 的第二博客');
+    await user.type(
+      screen.getByPlaceholderText(/atom\.xml/),
+      'https://captain2.ctf.test/atom.xml',
+    );
+    await user.click(screen.getByRole('button', { name: /保存博客/ }));
+    expect(await screen.findByText('Captain 的第二博客')).toBeInTheDocument();
+    expect(createdOwnFeedPayload).not.toBeNull();
+
+    // Switch to "全队博客与规则" tab -> shows regular users AND other admins AND self with their rules
+    await user.click(screen.getByRole('tab', { name: /全队博客与规则/ }));
+    expect(await screen.findByText('Alice 的 Web 笔记')).toBeInTheDocument();
+    expect(screen.getByText('Vice 的密码学博客')).toBeInTheDocument();
+    expect(screen.getByText('not has_tag("生活")')).toBeInTheDocument();
+    expect(screen.getByText('`[Web] ${title}`')).toBeInTheDocument();
+    expect(screen.getByText('truncate(plain_content, 500)')).toBeInTheDocument();
+    expect(screen.getByText('icontains(title, "lattice")')).toBeInTheDocument();
+
+    // Filter by another admin (Vice)
+    await user.selectOptions(screen.getByLabelText('按添加者筛选博客'), '3');
+    expect(await screen.findByText('Vice 的密码学博客')).toBeInTheDocument();
+    expect(screen.queryByText('Alice 的 Web 笔记')).not.toBeInTheDocument();
+
+    // Reset filter and inspect Alice's synced articles
+    await user.click(screen.getByRole('button', { name: /查看全部成员/ }));
+    expect(await screen.findByText('Alice 的 Web 笔记')).toBeInTheDocument();
+    const articleButtons = screen.getAllByRole('button', { name: /查看文章/ });
+    await user.click(articleButtons[1]);
+    expect(await screen.findByText('[Web] SSRF Bypass')).toBeInTheDocument();
+  });
+
+  it('filters AdminPage all-team blogs & rules when clicking 查看博客 from member roster', async () => {
+    const teamFeeds = [
+      {
+        id: 201,
+        user_id: 2,
+        webhook_id: 2,
+        name: 'Alice 的安全博客',
+        feed_url: 'https://alice.ctf.test/atom.xml',
+        site_url: 'https://alice.ctf.test',
+        interval_seconds: 900,
+        is_enabled: true,
+        skip_initial_items: true,
+        notify_on_update: false,
+        filter_expr: 'has_tag("ctf")',
+        title_expr: '',
+        description_expr: 'truncate(plain_content, 500)',
+        is_seeded: true,
+        next_fetch_at: 1700001800,
+        last_fetch_at: 1700000000,
+        last_success_at: 1700000000,
+        last_error: '',
+        consecutive_failures: 0,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+        owner: {
+          id: 2,
+          display_name: 'Alice',
+          email: 'alice@ctf.test',
+          subject: 'alice',
+          avatar_url: '',
+          role: 'user',
+          is_active: true,
+        },
+        channel_name: '战队主群',
+        is_shared_channel: true,
+      },
+      {
+        id: 202,
+        user_id: 1,
+        webhook_id: 2,
+        name: 'Captain 的个人博客',
+        feed_url: 'https://captain.ctf.test/rss.xml',
+        site_url: 'https://captain.ctf.test',
+        interval_seconds: 1800,
+        is_enabled: true,
+        skip_initial_items: true,
+        notify_on_update: false,
+        filter_expr: 'has_tag("pwn")',
+        title_expr: '',
+        description_expr: '',
+        is_seeded: true,
+        next_fetch_at: 1700001800,
+        last_fetch_at: 1700000000,
+        last_success_at: 1700000000,
+        last_error: '',
+        consecutive_failures: 0,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+        owner: {
+          id: 1,
+          display_name: 'Captain',
+          email: 'captain@ctf.test',
+          subject: 'admin1',
+          avatar_url: '',
+          role: 'admin',
+          is_active: true,
+        },
+        channel_name: '战队主群',
+        is_shared_channel: true,
+      },
+    ];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/mascot/manifest.json')) return new Response('', { status: 404 });
+      if (url.includes('/api/v1/me')) {
+        return new Response(
+          JSON.stringify({
+            user: {
+              id: 1,
+              issuer: 'https://sso.example.com',
+              subject: 'admin1',
+              email: 'captain@ctf.test',
+              display_name: 'Captain',
+              avatar_url: '',
+              role: 'admin',
+              is_active: true,
+              created_at: 1700000000,
+              last_login_at: 1700000000,
+            },
+            csrf_token: 'admin-csrf',
+            limits: {
+              min_poll_interval_seconds: 60,
+              max_poll_interval_seconds: 86400,
+              default_poll_interval_seconds: 900,
+              max_feeds_per_user: 50,
+              max_webhooks_per_user: 10,
+              max_llm_calls_per_article: 3,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/admin/stats')) {
+        return new Response(
+          JSON.stringify({
+            total_users: 2,
+            active_users: 2,
+            total_feeds: 2,
+            enabled_feeds: 2,
+            failing_feeds: 0,
+            total_webhooks: 1,
+            pending_deliveries: 0,
+            failed_deliveries_24h: 0,
+            succeeded_deliveries_24h: 0,
+            llm_calls_24h: 0,
+            llm_errors_24h: 0,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/admin/users')) {
+        return new Response(
+          JSON.stringify({
+            users: [
+              {
+                id: 1,
+                issuer: 'https://sso.example.com',
+                subject: 'admin1',
+                email: 'captain@ctf.test',
+                display_name: 'Captain',
+                avatar_url: '',
+                role: 'admin',
+                is_active: true,
+                created_at: 1700000000,
+                last_login_at: 1700000000,
+                feed_count: 1,
+                webhook_count: 1,
+                delivery_count: 0,
+                llm_calls_24h: 0,
+              },
+              {
+                id: 2,
+                issuer: 'https://sso.example.com',
+                subject: 'alice',
+                email: 'alice@ctf.test',
+                display_name: 'Alice',
+                avatar_url: '',
+                role: 'user',
+                is_active: true,
+                created_at: 1700000000,
+                last_login_at: 1700000000,
+                feed_count: 1,
+                webhook_count: 0,
+                delivery_count: 0,
+                llm_calls_24h: 0,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/admin/feeds')) {
+        const parsed = new URL(url, 'http://localhost');
+        const uid = parsed.searchParams.get('user_id');
+        const filtered = uid ? teamFeeds.filter((f) => String(f.user_id) === uid) : teamFeeds;
+        return new Response(JSON.stringify({ feeds: filtered }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/admin/llm')) {
+        return new Response(
+          JSON.stringify({
+            source: 'default',
+            default_abstract_preset: '',
+            max_concurrent_requests: 8,
+            max_calls_per_article: 3,
+            max_calls_per_user_per_hour: 120,
+            providers: [],
+            presets: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/admin/audit-logs')) {
+        return new Response(JSON.stringify({ audit_logs: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<AdminPage />, ['/admin']);
+
+    // Initially shows both Captain's (admin) and Alice's (user) blogs & rules
+    expect(await screen.findByText('Alice 的安全博客')).toBeInTheDocument();
+    expect(screen.getByText('Captain 的个人博客')).toBeInTheDocument();
+    expect(screen.getByText('has_tag("ctf")')).toBeInTheDocument();
+    expect(screen.getByText('has_tag("pwn")')).toBeInTheDocument();
+
+    // Click "查看博客" on Alice's row (second user in roster)
+    const viewButtons = screen.getAllByRole('button', { name: /查看博客/ });
+    await user.click(viewButtons[1]);
+
+    expect(await screen.findByText('当前仅看：Alice')).toBeInTheDocument();
+    expect(screen.getByText('Alice 的安全博客')).toBeInTheDocument();
+    expect(screen.queryByText('Captain 的个人博客')).not.toBeInTheDocument();
   });
 });

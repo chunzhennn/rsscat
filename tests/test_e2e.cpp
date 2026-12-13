@@ -1204,3 +1204,236 @@ TEST(AdminLlmPersistenceTest, EditEncryptPersistHotReloadAndTestPresets) {
   std::filesystem::remove(tmp_db.string() + "-wal");
   std::filesystem::remove(tmp_db.string() + "-shm");
 }
+
+TEST(AdminFeedsInspectionAndOwnBlogTest, AdminInspectsAllUsersAndAdminsBlogsWhileManagingOwn) {
+  const auto tmp_db = std::filesystem::temp_directory_path() / "rsscat_test_admin_feeds.db";
+  std::filesystem::remove(tmp_db);
+  std::filesystem::remove(tmp_db.string() + "-wal");
+  std::filesystem::remove(tmp_db.string() + "-shm");
+
+  auto db_res = db::Database::open(tmp_db.string());
+  ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+  auto database = *db_res;
+
+  boost::asio::io_context ioc(4);
+
+  auto cfg = make_e2e_config(tmp_db.string());
+  auto http_client = std::make_shared<http::HttpClient>();
+  auto oauth_service = std::make_shared<auth::OAuthService>(cfg, database, http_client);
+  auto llm_transport = std::make_shared<E2EMockLlmTransport>();
+  auto llm_service = std::make_shared<llm_svc::LlmService>(cfg.llm, database, llm_transport);
+  auto article_fetcher =
+      std::make_shared<article::ArticleFetcher>(http_client, cfg.security.parsed_feed_allow_cidrs);
+  auto dsl_engine = std::make_shared<dsl::DslEngine>(llm_service, article_fetcher);
+  auto delivery_worker = std::make_shared<webhook::DeliveryWorker>(
+      ioc, database, http_client, cfg.security.parsed_webhook_allow_cidrs);
+  auto feed_poller = std::make_shared<poller::FeedPoller>(
+      ioc, cfg.security, database, http_client, dsl_engine, delivery_worker);
+
+  auto app_ctx = std::make_shared<api::AppContext>();
+  app_ctx->config = cfg;
+  app_ctx->db = database;
+  app_ctx->oauth = oauth_service;
+  app_ctx->llm = llm_service;
+  app_ctx->dsl = dsl_engine;
+  app_ctx->delivery_worker = delivery_worker;
+  app_ctx->poller = feed_poller;
+
+  http::ServerOptions api_opts;
+  api_opts.bind = "127.0.0.1";
+  api_opts.port = 0;
+  http::HttpServer api_server(ioc, api_opts, api::build_router(app_ctx));
+  ASSERT_TRUE(api_server.start().has_value());
+  const std::string api_base = "http://127.0.0.1:" + std::to_string(api_server.bound_port());
+
+  auto work_guard = boost::asio::make_work_guard(ioc);
+  std::vector<std::jthread> io_threads;
+  for (int i = 0; i < 2; ++i) {
+    io_threads.emplace_back([&ioc] { ioc.run(); });
+  }
+
+  auto api_call = [&](std::string method, std::string path, const SessionCreds* creds,
+                      const nlohmann::json& json_body = nullptr) -> http::ClientResponse {
+    http::ClientRequest req;
+    req.method = std::move(method);
+    req.url = api_base + path;
+    req.ssrf_check = false;
+    req.max_redirects = 0;
+    if (creds) {
+      req.headers.emplace_back("Cookie", creds->cookie_header);
+      if (req.method != "GET" && req.method != "HEAD") {
+        req.headers.emplace_back("X-CSRF-Token", creds->csrf_token);
+      }
+    }
+    if (!json_body.is_null()) {
+      req.headers.emplace_back("Content-Type", "application/json");
+      req.body = json_body.dump();
+    }
+    auto fut = boost::asio::co_spawn(ioc, http_client->send(std::move(req)), boost::asio::use_future);
+    auto r = fut.get();
+    EXPECT_TRUE(r.has_value()) << (r ? "" : r.error().message);
+    return r ? *r : http::ClientResponse{};
+  };
+
+  auto alice = create_test_user_session(database, "alice-sub", "alice@ctf.test", "Alice", false);
+  auto admin1 = create_test_user_session(database, "admin1-sub", "captain@ctf.test", "Captain", true);
+  auto admin2 = create_test_user_session(database, "admin2-sub", "vice@ctf.test", "Vice", true);
+
+  // Admin 1 configures shared group channel
+  auto ch_r = api_call("POST", "/api/v1/webhooks", &admin1,
+                       nlohmann::json{
+                           {"name", "战队推送群"},
+                           {"url", "http://127.0.0.1:9999/hook"},
+                           {"http_method", "POST"},
+                           {"body_template", R"({"title":"{{title}}"})"},
+                           {"is_shared", true},
+                           {"is_default", true},
+                       });
+  ASSERT_EQ(ch_r.status, 201) << ch_r.body;
+
+  // Regular user Alice adds a blog with custom rules
+  auto f_alice_r = api_call("POST", "/api/v1/feeds", &alice,
+                            nlohmann::json{
+                                {"name", "Alice 的 Web 笔记"},
+                                {"feed_url", "http://127.0.0.1:18080/alice.xml"},
+                                {"site_url", "http://127.0.0.1:18080/alice"},
+                                {"interval_seconds", 900},
+                                {"filter_expr", R"(not has_tag("生活"))"},
+                                {"title_expr", R"(`[Web] ${title}`)"},
+                                {"description_expr", R"(truncate(plain_content, 500))"},
+                            });
+  ASSERT_EQ(f_alice_r.status, 201) << f_alice_r.body;
+  const auto alice_feed_id = nlohmann::json::parse(f_alice_r.body)["feed"]["id"].get<std::int64_t>();
+
+  // Admin 1 (as a user) adds their OWN blog
+  auto f_admin1_r = api_call("POST", "/api/v1/feeds", &admin1,
+                             nlohmann::json{
+                                 {"name", "Captain 的内核笔记"},
+                                 {"feed_url", "http://127.0.0.1:18080/captain.xml"},
+                                 {"interval_seconds", 1200},
+                                 {"filter_expr", R"(has_tag("kernel"))"},
+                                 {"title_expr", R"(`[Kernel] ${title}`)"},
+                             });
+  ASSERT_EQ(f_admin1_r.status, 201) << f_admin1_r.body;
+  const auto admin1_feed_id = nlohmann::json::parse(f_admin1_r.body)["feed"]["id"].get<std::int64_t>();
+
+  // Admin 2 adds their OWN blog
+  auto f_admin2_r = api_call("POST", "/api/v1/feeds", &admin2,
+                             nlohmann::json{
+                                 {"name", "Vice 的密码学博客"},
+                                 {"feed_url", "http://127.0.0.1:18080/vice.xml"},
+                                 {"interval_seconds", 1800},
+                                 {"filter_expr", R"(icontains(title, "CTF"))"},
+                             });
+  ASSERT_EQ(f_admin2_r.status, 201) << f_admin2_r.body;
+
+  // Record a seen article on Alice's feed
+  const auto now = time_util::now_epoch_sec();
+  ASSERT_TRUE(database->sync([&](db::Repository& repo) {
+    db::SeenArticle a;
+    a.feed_id = alice_feed_id;
+    a.user_id = alice.user_id;
+    a.identity_key = "alice-post-1";
+    a.content_hash = "hash-1";
+    a.article_url = "http://127.0.0.1:18080/alice/p1";
+    a.raw_title = "SSRF Bypass";
+    a.matched = true;
+    a.rendered_title = "[Web] SSRF Bypass";
+    a.rendered_description = "Summary of SSRF bypass";
+    a.first_seen_at = now;
+    a.last_seen_at = now;
+    return repo.record_article_and_enqueue_delivery(a, std::nullopt);
+  }).has_value());
+
+  // 1. Regular user Alice is forbidden from admin feeds endpoints
+  EXPECT_EQ(api_call("GET", "/api/v1/admin/feeds", &alice).status, 403);
+  EXPECT_EQ(api_call("GET", "/api/v1/admin/feeds/" + std::to_string(alice_feed_id), &alice).status, 403);
+  EXPECT_EQ(api_call("GET", "/api/v1/admin/feeds/" + std::to_string(alice_feed_id) + "/articles", &alice).status,
+            403);
+
+  // 2. Admin 1's personal /api/v1/feeds stays strictly scoped to Admin 1's OWN blog!
+  auto admin1_own = api_call("GET", "/api/v1/feeds", &admin1);
+  ASSERT_EQ(admin1_own.status, 200);
+  auto own_j = nlohmann::json::parse(admin1_own.body);
+  ASSERT_EQ(own_j["feeds"].size(), 1U);
+  EXPECT_EQ(own_j["feeds"][0]["id"].get<std::int64_t>(), admin1_feed_id);
+  EXPECT_EQ(own_j["feeds"][0]["name"].get<std::string>(), "Captain 的内核笔记");
+
+  // 3. Admin 1 can inspect ALL users' (including admins') blogs and rules via /api/v1/admin/feeds
+  auto all_r = api_call("GET", "/api/v1/admin/feeds", &admin1);
+  ASSERT_EQ(all_r.status, 200) << all_r.body;
+  auto all_j = nlohmann::json::parse(all_r.body);
+  ASSERT_EQ(all_j["feeds"].size(), 3U);
+
+  bool saw_alice = false;
+  bool saw_admin1 = false;
+  bool saw_admin2 = false;
+  for (const auto& item : all_j["feeds"]) {
+    const auto owner_name = item["owner"]["display_name"].get<std::string>();
+    const auto owner_role = item["owner"]["role"].get<std::string>();
+    if (owner_name == "Alice") {
+      saw_alice = true;
+      EXPECT_EQ(owner_role, "user");
+      EXPECT_EQ(item["filter_expr"].get<std::string>(), R"(not has_tag("生活"))");
+      EXPECT_EQ(item["title_expr"].get<std::string>(), R"(`[Web] ${title}`)");
+      EXPECT_EQ(item["description_expr"].get<std::string>(), R"(truncate(plain_content, 500))");
+      EXPECT_EQ(item["channel_name"].get<std::string>(), "战队推送群");
+    } else if (owner_name == "Captain") {
+      saw_admin1 = true;
+      EXPECT_EQ(owner_role, "admin");
+      EXPECT_EQ(item["filter_expr"].get<std::string>(), R"(has_tag("kernel"))");
+    } else if (owner_name == "Vice") {
+      saw_admin2 = true;
+      EXPECT_EQ(owner_role, "admin");
+      EXPECT_EQ(item["filter_expr"].get<std::string>(), R"(icontains(title, "CTF"))");
+    }
+  }
+  EXPECT_TRUE(saw_alice && saw_admin1 && saw_admin2);
+
+  // 4. Filter by user_id (including another admin) and search by rule text
+  auto filter_admin2 =
+      api_call("GET", "/api/v1/admin/feeds?user_id=" + std::to_string(admin2.user_id), &admin1);
+  ASSERT_EQ(filter_admin2.status, 200);
+  auto fa2_j = nlohmann::json::parse(filter_admin2.body);
+  ASSERT_EQ(fa2_j["feeds"].size(), 1U);
+  EXPECT_EQ(fa2_j["feeds"][0]["owner"]["display_name"].get<std::string>(), "Vice");
+
+  auto search_rule = api_call("GET", "/api/v1/admin/feeds?q=kernel", &admin1);
+  ASSERT_EQ(search_rule.status, 200);
+  auto sr_j = nlohmann::json::parse(search_rule.body);
+  ASSERT_EQ(sr_j["feeds"].size(), 1U);
+  EXPECT_EQ(sr_j["feeds"][0]["id"].get<std::int64_t>(), admin1_feed_id);
+
+  // 5. Inspect single feed and its synced articles across users
+  auto detail_r = api_call("GET", "/api/v1/admin/feeds/" + std::to_string(alice_feed_id), &admin1);
+  ASSERT_EQ(detail_r.status, 200) << detail_r.body;
+  EXPECT_EQ(nlohmann::json::parse(detail_r.body)["feed"]["owner"]["display_name"], "Alice");
+
+  auto arts_r = api_call("GET", "/api/v1/admin/feeds/" + std::to_string(alice_feed_id) + "/articles",
+                         &admin1);
+  ASSERT_EQ(arts_r.status, 200) << arts_r.body;
+  auto arts_j = nlohmann::json::parse(arts_r.body);
+  ASSERT_EQ(arts_j["articles"].size(), 1U);
+  EXPECT_EQ(arts_j["articles"][0]["rendered_title"].get<std::string>(), "[Web] SSRF Bypass");
+
+  // 6. Admin 1 updates & deletes their own blog; other users' blogs remain intact
+  auto upd_own = api_call("PATCH", "/api/v1/feeds/" + std::to_string(admin1_feed_id), &admin1,
+                          nlohmann::json{{"name", "Captain 的 Linux 内核笔记"}});
+  ASSERT_EQ(upd_own.status, 200) << upd_own.body;
+  EXPECT_EQ(nlohmann::json::parse(upd_own.body)["feed"]["name"], "Captain 的 Linux 内核笔记");
+
+  auto del_own = api_call("DELETE", "/api/v1/feeds/" + std::to_string(admin1_feed_id), &admin1);
+  ASSERT_EQ(del_own.status, 204);
+
+  auto after_del = api_call("GET", "/api/v1/admin/feeds", &admin1);
+  ASSERT_EQ(after_del.status, 200);
+  EXPECT_EQ(nlohmann::json::parse(after_del.body)["feeds"].size(), 2U);
+
+  api_server.stop();
+  work_guard.reset();
+  io_threads.clear();
+  database->shutdown();
+  std::filesystem::remove(tmp_db);
+  std::filesystem::remove(tmp_db.string() + "-wal");
+  std::filesystem::remove(tmp_db.string() + "-shm");
+}

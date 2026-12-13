@@ -122,11 +122,34 @@ Delivery read_delivery_joined(const Statement& st) {
   return d;
 }
 
+AdminFeedSummary read_admin_feed(const Statement& st) {
+  AdminFeedSummary s;
+  s.feed = read_feed(st);
+  s.owner_display_name = st.col_text(23);
+  s.owner_email = st.col_text(24);
+  s.owner_subject = st.col_text(25);
+  s.owner_avatar_url = st.col_text(26);
+  s.owner_role = user_role_from_string(st.col_text(27));
+  s.owner_is_active = st.col_bool(28);
+  s.channel_name = st.col_text(29);
+  s.webhook_is_shared = st.col_bool(30);
+  return s;
+}
+
 constexpr std::string_view kFeedCols =
     "id, user_id, webhook_id, name, feed_url, site_url, interval_seconds, is_enabled, "
     "skip_initial_items, notify_on_update, filter_expr, title_expr, description_expr, "
     "etag, last_modified, is_seeded, next_fetch_at, last_fetch_at, last_success_at, "
     "last_error, consecutive_failures, created_at, updated_at";
+
+constexpr std::string_view kAdminFeedJoinedCols =
+    "f.id, f.user_id, f.webhook_id, f.name, f.feed_url, f.site_url, f.interval_seconds, "
+    "f.is_enabled, f.skip_initial_items, f.notify_on_update, f.filter_expr, f.title_expr, "
+    "f.description_expr, f.etag, f.last_modified, f.is_seeded, f.next_fetch_at, "
+    "f.last_fetch_at, f.last_success_at, f.last_error, f.consecutive_failures, "
+    "f.created_at, f.updated_at, "
+    "u.display_name, u.email, u.subject, u.avatar_url, u.role, u.is_active, "
+    "COALESCE(w.name, ''), COALESCE(w.is_shared, 0)";
 
 constexpr std::string_view kWebhookCols =
     "id, user_id, name, url, http_method, headers_json, body_template, signing_secret, "
@@ -1149,6 +1172,89 @@ Result<std::optional<User>> Repository::admin_update_user(std::int64_t user_id,
 
   if (auto r = tx.commit(); !r) return std::unexpected(r.error());
   return std::optional<User>{std::move(updated)};
+}
+
+Result<std::vector<AdminFeedSummary>> Repository::admin_list_feeds(
+    std::optional<std::int64_t> user_id, std::string_view search, int limit, int offset) {
+  std::string sql =
+      "SELECT " + std::string(kAdminFeedJoinedCols) +
+      " FROM feeds f "
+      "JOIN users u ON u.id = f.user_id "
+      "LEFT JOIN webhooks w ON w.id = f.webhook_id";
+
+  bool has_where = false;
+  if (user_id) {
+    sql += " WHERE f.user_id = ?";
+    has_where = true;
+  }
+  if (!search.empty()) {
+    sql += has_where ? " AND " : " WHERE ";
+    sql += "(f.name LIKE ? OR f.feed_url LIKE ? OR f.site_url LIKE ? "
+           "OR f.filter_expr LIKE ? OR f.title_expr LIKE ? OR f.description_expr LIKE ? "
+           "OR u.display_name LIKE ? OR u.email LIKE ? OR u.subject LIKE ?)";
+  }
+  sql += " ORDER BY f.updated_at DESC, f.id DESC LIMIT ? OFFSET ?;";
+
+  auto st = conn_.prepare(sql);
+  if (!st) return std::unexpected(st.error());
+  int idx = 1;
+  if (user_id) {
+    if (auto r = st->bind_int64(idx++, *user_id); !r) return std::unexpected(r.error());
+  }
+  if (!search.empty()) {
+    const std::string pat = "%" + std::string(search) + "%";
+    for (int i = 0; i < 9; ++i) {
+      if (auto r = st->bind_text(idx++, pat); !r) return std::unexpected(r.error());
+    }
+  }
+  if (auto r = st->bind_int(idx++, limit); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_int(idx++, offset); !r) return std::unexpected(r.error());
+
+  std::vector<AdminFeedSummary> out;
+  while (true) {
+    auto row = st->step();
+    if (!row) return std::unexpected(row.error());
+    if (!*row) break;
+    out.push_back(read_admin_feed(*st));
+  }
+  return out;
+}
+
+Result<std::optional<AdminFeedSummary>> Repository::admin_get_feed(std::int64_t feed_id) {
+  auto st = conn_.prepare(
+      "SELECT " + std::string(kAdminFeedJoinedCols) +
+      " FROM feeds f "
+      "JOIN users u ON u.id = f.user_id "
+      "LEFT JOIN webhooks w ON w.id = f.webhook_id "
+      "WHERE f.id = ?;");
+  if (!st) return std::unexpected(st.error());
+  if (auto r = st->bind_int64(1, feed_id); !r) return std::unexpected(r.error());
+  auto row = st->step();
+  if (!row) return std::unexpected(row.error());
+  if (!*row) return std::optional<AdminFeedSummary>{std::nullopt};
+  return std::optional<AdminFeedSummary>{read_admin_feed(*st)};
+}
+
+Result<std::vector<SeenArticle>> Repository::admin_list_feed_articles(std::int64_t feed_id,
+                                                                      int limit, int offset) {
+  auto st = conn_.prepare(
+      "SELECT id, feed_id, user_id, identity_key, content_hash, article_url, raw_title, "
+      "published_at, matched, rendered_title, rendered_description, eval_error, "
+      "first_seen_at, last_seen_at "
+      "FROM seen_articles WHERE feed_id = ? "
+      "ORDER BY first_seen_at DESC, id DESC LIMIT ? OFFSET ?;");
+  if (!st) return std::unexpected(st.error());
+  if (auto r = st->bind_int64(1, feed_id); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_int(2, limit); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_int(3, offset); !r) return std::unexpected(r.error());
+  std::vector<SeenArticle> out;
+  while (true) {
+    auto row = st->step();
+    if (!row) return std::unexpected(row.error());
+    if (!*row) break;
+    out.push_back(read_seen_article(*st));
+  }
+  return out;
 }
 
 Result<GlobalStats> Repository::admin_get_global_stats(std::int64_t now) {

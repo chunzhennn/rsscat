@@ -102,4 +102,29 @@ describe('apiClient', () => {
     expect(getCsrfToken()).toBe('');
     expect(on401).not.toHaveBeenCalled();
   });
+
+  it('queries admin feeds and feed articles with expected parameters', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ feeds: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ articles: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+
+    await api.adminListFeeds({ user_id: 7, q: 'has_tag', limit: 50, offset: 10 });
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/api/v1/admin/feeds?user_id=7&q=has_tag&limit=50&offset=10',
+    );
+
+    await api.adminListFeedArticles(99, 25, 0);
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/admin/feeds/99/articles?limit=25&offset=0');
+  });
 });

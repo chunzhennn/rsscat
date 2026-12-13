@@ -1,4 +1,5 @@
 import type {
+  AdminFeed,
   AdminGlobalStats,
   ApiErrorEnvelope,
   AuditLog,
@@ -258,6 +259,22 @@ export const api = {
       method: 'PATCH',
       body,
     });
+  },
+  adminListFeeds(params: { user_id?: number; q?: string; limit?: number; offset?: number } = {}) {
+    const qs = new URLSearchParams();
+    if (params.user_id !== undefined) qs.set('user_id', String(params.user_id));
+    if (params.q) qs.set('q', params.q);
+    qs.set('limit', String(params.limit ?? 100));
+    qs.set('offset', String(params.offset ?? 0));
+    return apiRequest<{ feeds: AdminFeed[] }>(`/api/v1/admin/feeds?${qs.toString()}`);
+  },
+  adminGetFeed(id: number) {
+    return apiRequest<{ feed: AdminFeed }>(`/api/v1/admin/feeds/${id}`);
+  },
+  adminListFeedArticles(id: number, limit = 50, offset = 0) {
+    return apiRequest<{ articles: SeenArticle[] }>(
+      `/api/v1/admin/feeds/${id}/articles?limit=${limit}&offset=${offset}`,
+    );
   },
   adminStats() {
     return apiRequest<AdminGlobalStats>('/api/v1/admin/stats');

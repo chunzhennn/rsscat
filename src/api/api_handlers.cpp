@@ -121,6 +121,23 @@ nlohmann::json feed_to_json(const db::Feed& f) {
   return j;
 }
 
+nlohmann::json admin_feed_to_json(const db::AdminFeedSummary& s) {
+  nlohmann::json j = feed_to_json(s.feed);
+  j["user_id"] = s.feed.user_id;
+  j["owner"] = {
+      {"id", s.feed.user_id},
+      {"display_name", s.owner_display_name},
+      {"email", s.owner_email},
+      {"subject", s.owner_subject},
+      {"avatar_url", s.owner_avatar_url},
+      {"role", std::string(db::to_string(s.owner_role))},
+      {"is_active", s.owner_is_active},
+  };
+  j["channel_name"] = s.channel_name;
+  j["is_shared_channel"] = s.webhook_is_shared;
+  return j;
+}
+
 nlohmann::json seen_article_to_json(const db::SeenArticle& a) {
   return {
       {"id", a.id},
@@ -353,7 +370,7 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
   r.add("GET", "/healthz", [ctx](http::Request&) -> asio::awaitable<http::Response> {
     auto ping = co_await ctx->db->exec([](db::Repository& repo) { return repo.ping(); });
     if (!ping) co_return http::Response::error(ping.error());
-    co_return http::Response::json(200, {{"status", "ok"}, {"version", "0.1.0"}});
+    co_return http::Response::json(200, {{"status", "ok"}, {"version", "0.2.0"}});
   });
 
   // --- Auth & Session ---
@@ -1225,6 +1242,67 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
 
     co_return http::Response::json(200, {{"user", user_to_json(**updated)}});
   });
+
+  r.add("GET", "/api/v1/admin/feeds", [ctx](http::Request& req) -> asio::awaitable<http::Response> {
+    auto auth = co_await require_admin(*ctx, req, false);
+    if (!auth) co_return http::Response::error(auth.error());
+    const auto user_id = req.query_int64("user_id");
+    const std::string q = req.query("q").value_or("");
+    const int limit = parse_limit(req, 100);
+    const int offset = parse_offset(req);
+
+    auto feeds = co_await ctx->db->exec([user_id, q, limit, offset](db::Repository& repo) {
+      return repo.admin_list_feeds(user_id, q, limit, offset);
+    });
+    if (!feeds) co_return http::Response::error(feeds.error());
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& f : *feeds) arr.push_back(admin_feed_to_json(f));
+    co_return http::Response::json(200, {{"feeds", std::move(arr)}});
+  });
+
+  r.add("GET", "/api/v1/admin/feeds/:id", [ctx](http::Request& req) -> asio::awaitable<http::Response> {
+    auto auth = co_await require_admin(*ctx, req, false);
+    if (!auth) co_return http::Response::error(auth.error());
+    const auto id = req.path_int64("id");
+    if (!id) co_return http::Response::error(Error{ErrorCode::InvalidArgument, "invalid feed id"});
+
+    auto feed = co_await ctx->db->exec([fid = *id](db::Repository& repo) {
+      return repo.admin_get_feed(fid);
+    });
+    if (!feed) co_return http::Response::error(feed.error());
+    if (!feed->has_value()) {
+      co_return http::Response::error(Error{ErrorCode::NotFound, "feed not found"});
+    }
+    co_return http::Response::json(200, {{"feed", admin_feed_to_json(**feed)}});
+  });
+
+  r.add("GET", "/api/v1/admin/feeds/:id/articles",
+        [ctx](http::Request& req) -> asio::awaitable<http::Response> {
+          auto auth = co_await require_admin(*ctx, req, false);
+          if (!auth) co_return http::Response::error(auth.error());
+          const auto id = req.path_int64("id");
+          if (!id) {
+            co_return http::Response::error(Error{ErrorCode::InvalidArgument, "invalid feed id"});
+          }
+
+          auto feed = co_await ctx->db->exec([fid = *id](db::Repository& repo) {
+            return repo.admin_get_feed(fid);
+          });
+          if (!feed) co_return http::Response::error(feed.error());
+          if (!feed->has_value()) {
+            co_return http::Response::error(Error{ErrorCode::NotFound, "feed not found"});
+          }
+
+          const int limit = parse_limit(req);
+          const int offset = parse_offset(req);
+          auto arts = co_await ctx->db->exec([fid = *id, limit, offset](db::Repository& repo) {
+            return repo.admin_list_feed_articles(fid, limit, offset);
+          });
+          if (!arts) co_return http::Response::error(arts.error());
+          nlohmann::json arr = nlohmann::json::array();
+          for (const auto& a : *arts) arr.push_back(seen_article_to_json(a));
+          co_return http::Response::json(200, {{"articles", std::move(arr)}});
+        });
 
   r.add("GET", "/api/v1/admin/stats", [ctx](http::Request& req) -> asio::awaitable<http::Response> {
     auto auth = co_await require_admin(*ctx, req, false);

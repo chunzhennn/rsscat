@@ -107,6 +107,18 @@ struct Feed {
   std::int64_t updated_at = 0;
 };
 
+struct AdminFeedSummary {
+  Feed feed;
+  std::string owner_display_name;
+  std::string owner_email;
+  std::string owner_subject;
+  std::string owner_avatar_url;
+  UserRole owner_role = UserRole::User;
+  bool owner_is_active = true;
+  std::string channel_name;
+  bool webhook_is_shared = false;
+};
+
 struct SeenArticle {
   std::int64_t id = 0;
   std::int64_t feed_id = 0;

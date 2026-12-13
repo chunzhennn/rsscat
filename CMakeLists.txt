@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 4.1)
 
 project(rsscat
-  VERSION 0.1.0
+  VERSION 0.2.0
   DESCRIPTION "Multi-tenant RSS blog monitor and group notification service with OAuth SSO, async DSL, libllm, and webhooks"
   LANGUAGES C CXX
 )
@@ -62,7 +62,7 @@ if(EXISTS "${RSSCAT_LIBLLM_DIR}/CMakeLists.txt")
 else()
   message(STATUS "Local libllm not found at '${RSSCAT_LIBLLM_DIR}'; fetching from GitHub...")
   FetchContent_Declare(libllm
-    URL https://github.com/chunzhennn/libllm/archive/87383c4224c41472681bcd06967f943ccc223f78.tar.gz
+    URL https://github.com/chunzhennn/libllm/archive/e2fbc2846f33d987d1df853a6ee6d48d95972047.tar.gz
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
   )
   FetchContent_MakeAvailable(libllm)

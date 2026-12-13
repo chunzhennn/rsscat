@@ -118,6 +118,12 @@ class Repository {
   Result<std::optional<User>> admin_update_user(std::int64_t user_id,
                                                 std::optional<UserRole> role,
                                                 std::optional<bool> is_active);
+  Result<std::vector<AdminFeedSummary>> admin_list_feeds(std::optional<std::int64_t> user_id,
+                                                         std::string_view search, int limit = 100,
+                                                         int offset = 0);
+  Result<std::optional<AdminFeedSummary>> admin_get_feed(std::int64_t feed_id);
+  Result<std::vector<SeenArticle>> admin_list_feed_articles(std::int64_t feed_id, int limit = 50,
+                                                            int offset = 0);
   Result<GlobalStats> admin_get_global_stats(std::int64_t now);
   Result<void> insert_audit_log(const AuditLog& log);
   Result<std::vector<AuditLog>> admin_list_audit_logs(int limit = 100, int offset = 0);

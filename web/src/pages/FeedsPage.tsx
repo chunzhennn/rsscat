@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'motion/react';
 import {
   AlertCircle,
+  BookMarked,
   BookOpen,
   CheckCircle2,
   Clock,
@@ -15,11 +16,13 @@ import {
   Search,
   Settings2,
   Trash2,
+  Users,
   Wand2,
 } from 'lucide-react';
 import { api, ApiError } from '@/api/client';
 import type { DiscoveredFeed, Feed, FeedInput, PushChannel } from '@/api/types';
 import { useAuth } from '@/auth/AuthContext';
+import { AdminFeedsSection } from '@/components/AdminFeedsSection';
 import {
   ComicButton,
   ComicModal,
@@ -59,7 +62,9 @@ export const FeedsPage: React.FC = () => {
   const [fetchingId, setFetchingId] = useState<number | null>(null);
   const [filterMode, setFilterMode] = useState<string>('all');
   const [channelTouched, setChannelTouched] = useState(false);
+  const [viewMode, setViewMode] = useState<'mine' | 'team'>('mine');
   const hasGreetedRef = useRef(false);
+  const isAdmin = user?.role === 'admin';
 
   const defaultInterval = limits?.default_poll_interval_seconds ?? 900;
   const minInterval = limits?.min_poll_interval_seconds ?? 60;
@@ -157,6 +162,7 @@ export const FeedsPage: React.FC = () => {
     },
     onSuccess: (res, vars) => {
       queryClient.invalidateQueries({ queryKey: ['feeds'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-feeds'] });
       setEditorOpen(false);
       setFormError('');
       say(
@@ -178,6 +184,7 @@ export const FeedsPage: React.FC = () => {
     mutationFn: (id: number) => api.deleteFeed(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['feeds'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-feeds'] });
       say('idle', '好吧，猫不再帮你盯这个博客了。', 4000);
     },
     onError: (err) => {
@@ -284,8 +291,55 @@ export const FeedsPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* Quick Add Blog Section */}
-      <section className="comic-card bg-paper p-5 sm:p-6 space-y-4">
+      {isAdmin && (
+        <div
+          role="tablist"
+          aria-label="博客视图切换"
+          className="inline-flex items-center gap-1.5 p-1.5 rounded-2xl border-2 border-cocoa bg-paper shadow-[2px_2px_0px_#4A352A]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'mine'}
+            onClick={() => setViewMode('mine')}
+            className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs sm:text-sm font-bold transition-colors cursor-pointer ${
+              viewMode === 'mine'
+                ? 'bg-adzuki-soft border-2 border-cocoa text-cocoa shadow-[1px_1px_0px_#4A352A]'
+                : 'border-2 border-transparent text-latte hover:text-cocoa'
+            }`}
+          >
+            <BookMarked className="w-4 h-4" />
+            <span>我的博客（{feeds.length}）</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'team'}
+            onClick={() => setViewMode('team')}
+            className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs sm:text-sm font-bold transition-colors cursor-pointer ${
+              viewMode === 'team'
+                ? 'bg-butter border-2 border-cocoa text-cocoa shadow-[1px_1px_0px_#4A352A]'
+                : 'border-2 border-transparent text-latte hover:text-cocoa'
+            }`}
+          >
+            <Users className="w-4 h-4" />
+            <span>全队博客与规则</span>
+          </button>
+        </div>
+      )}
+
+      {isAdmin && viewMode === 'team' ? (
+        <AdminFeedsSection
+          onAddOwnBlog={() => {
+            setViewMode('mine');
+            openCreateModal();
+          }}
+          onManageOwnBlog={() => setViewMode('mine')}
+        />
+      ) : (
+        <>
+          {/* Quick Add Blog Section */}
+          <section className="comic-card bg-paper p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
           <div>
             <h1 className="font-display font-bold text-2xl text-cocoa flex items-center gap-2">
@@ -563,6 +617,8 @@ export const FeedsPage: React.FC = () => {
             );
           })}
         </div>
+      )}
+        </>
       )}
 
       {/* Create / Edit Blog Modal */}

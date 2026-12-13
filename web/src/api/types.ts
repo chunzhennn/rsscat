@@ -118,6 +118,23 @@ export interface Feed {
   updated_at: number;
 }
 
+export interface AdminFeedOwner {
+  id: number;
+  display_name: string;
+  email: string;
+  subject: string;
+  avatar_url: string;
+  role: UserRole;
+  is_active: boolean;
+}
+
+export interface AdminFeed extends Feed {
+  user_id: number;
+  owner: AdminFeedOwner;
+  channel_name: string;
+  is_shared_channel: boolean;
+}
+
 export interface FeedInput {
   name: string;
   feed_url: string;

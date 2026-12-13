@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  BookMarked,
   Cpu,
   Crown,
   FileClock,
@@ -15,6 +16,7 @@ import {
 import { api, ApiError } from '@/api/client';
 import type { UserRole } from '@/api/types';
 import { useAuth } from '@/auth/AuthContext';
+import { AdminFeedsSection } from '@/components/AdminFeedsSection';
 import { AdminLlmConfigCard } from '@/components/AdminLlmConfigCard';
 import { ComicButton, StampBadge } from '@/components/ui';
 import { formatEpoch } from '@/lib/format';
@@ -25,6 +27,7 @@ export const AdminPage: React.FC = () => {
   const { say } = useMascot();
   const queryClient = useQueryClient();
   const [searchQ, setSearchQ] = useState('');
+  const [selectedUserId, setSelectedUserId] = useState<number | null>(null);
 
   const statsQuery = useQuery({
     queryKey: ['admin-stats'],
@@ -76,6 +79,12 @@ export const AdminPage: React.FC = () => {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Link to="/feeds">
+            <ComicButton variant="butter" size="sm">
+              <BookMarked className="w-3.5 h-3.5" />
+              <span>我的博客</span>
+            </ComicButton>
+          </Link>
           <Link to="/webhooks">
             <ComicButton variant="primary" size="sm">
               <Send className="w-3.5 h-3.5" />
@@ -90,6 +99,7 @@ export const AdminPage: React.FC = () => {
               usersQuery.refetch();
               llmQuery.refetch();
               auditQuery.refetch();
+              queryClient.invalidateQueries({ queryKey: ['admin-feeds'] });
             }}
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -209,7 +219,20 @@ export const AdminPage: React.FC = () => {
                     </td>
                     <td className="py-3 px-3 text-latte">{formatEpoch(u.last_login_at)}</td>
                     <td className="py-3 pl-3 text-right">
-                      <div className="inline-flex gap-1.5">
+                      <div className="inline-flex flex-wrap justify-end gap-1.5">
+                        <ComicButton
+                          size="sm"
+                          variant={selectedUserId === u.id ? 'butter' : 'secondary'}
+                          onClick={() => {
+                            setSelectedUserId(u.id);
+                            document
+                              .getElementById('admin-feeds-section')
+                              ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                          }}
+                        >
+                          <BookMarked className="w-3 h-3" />
+                          <span>查看博客</span>
+                        </ComicButton>
                         <ComicButton
                           size="sm"
                           variant="secondary"
@@ -245,6 +268,14 @@ export const AdminPage: React.FC = () => {
           </table>
         </div>
       </section>
+
+      {/* All Team Blogs & Rules (all members + admins) */}
+      <AdminFeedsSection
+        id="admin-feeds-section"
+        users={users}
+        selectedUserId={selectedUserId}
+        onSelectUserId={setSelectedUserId}
+      />
 
       {/* Editable LLM Summary & Filter Config */}
       <AdminLlmConfigCard llm={llm} isLoading={llmQuery.isLoading} />

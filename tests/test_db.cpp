@@ -219,5 +219,130 @@ TEST(DatabaseTest, AppSettingsCrudAndUpsert) {
   EXPECT_FALSE(after_del->has_value());
 }
 
+TEST(DatabaseTest, AdminCanInspectAllFeedsAndRulesAcrossUsersAndAdmins) {
+  auto db_res = Database::open(":memory:");
+  ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+  auto db = *db_res;
+  const auto now = time_util::now_epoch_sec();
+
+  auto alice = db->sync([&](Repository& repo) {
+    return repo.upsert_oauth_user("https://idp", "sub-alice", "alice@ctf.test", "Alice", "", false, now);
+  });
+  auto admin1 = db->sync([&](Repository& repo) {
+    return repo.upsert_oauth_user("https://idp", "sub-admin1", "captain@ctf.test", "Captain", "", true, now);
+  });
+  auto admin2 = db->sync([&](Repository& repo) {
+    return repo.upsert_oauth_user("https://idp", "sub-admin2", "vice@ctf.test", "Vice", "", true, now);
+  });
+  ASSERT_TRUE(alice.has_value() && admin1.has_value() && admin2.has_value());
+
+  auto shared_wh = db->sync([&](Repository& repo) {
+    Webhook w;
+    w.user_id = admin1->id;
+    w.name = "战队主群";
+    w.url = "https://hooks.example.com/group";
+    w.body_template = R"({"title":"{{title}}"})";
+    w.is_shared = true;
+    w.is_default = true;
+    return repo.create_webhook(std::move(w));
+  });
+  ASSERT_TRUE(shared_wh.has_value());
+
+  auto f_alice = db->sync([&](Repository& repo) {
+    Feed f;
+    f.user_id = alice->id;
+    f.webhook_id = shared_wh->id;
+    f.name = "Alice Writeups";
+    f.feed_url = "https://alice.example.com/atom.xml";
+    f.interval_seconds = 900;
+    f.filter_expr = R"(not has_tag("生活"))";
+    f.title_expr = R"(`[Alice] ${title}`)";
+    f.description_expr = R"(truncate(plain_content, 500))";
+    return repo.create_feed(std::move(f));
+  });
+  auto f_admin1 = db->sync([&](Repository& repo) {
+    Feed f;
+    f.user_id = admin1->id;
+    f.webhook_id = shared_wh->id;
+    f.name = "Captain Pwn Notes";
+    f.feed_url = "https://captain.example.com/rss.xml";
+    f.interval_seconds = 1800;
+    f.filter_expr = R"(has_tag("pwn"))";
+    return repo.create_feed(std::move(f));
+  });
+  auto f_admin2 = db->sync([&](Repository& repo) {
+    Feed f;
+    f.user_id = admin2->id;
+    f.name = "Vice Crypto Lab";
+    f.feed_url = "https://vice.example.com/feed.xml";
+    f.interval_seconds = 1800;
+    f.filter_expr = R"(icontains(title, "lattice"))";
+    return repo.create_feed(std::move(f));
+  });
+  ASSERT_TRUE(f_alice.has_value() && f_admin1.has_value() && f_admin2.has_value());
+
+  // User-scoped list_feeds for admin1 returns ONLY admin1's own blog
+  auto own_feeds = db->sync([&](Repository& repo) { return repo.list_feeds(admin1->id); });
+  ASSERT_TRUE(own_feeds.has_value());
+  ASSERT_EQ(own_feeds->size(), 1U);
+  EXPECT_EQ((*own_feeds)[0].id, f_admin1->id);
+
+  // Admin list returns all 3 blogs (user + both admins) with owner and channel metadata
+  auto all_feeds = db->sync([&](Repository& repo) {
+    return repo.admin_list_feeds(std::nullopt, "", 50, 0);
+  });
+  ASSERT_TRUE(all_feeds.has_value());
+  ASSERT_EQ(all_feeds->size(), 3U);
+
+  // Filter by specific admin user_id
+  auto vice_feeds = db->sync([&](Repository& repo) {
+    return repo.admin_list_feeds(admin2->id, "", 50, 0);
+  });
+  ASSERT_TRUE(vice_feeds.has_value());
+  ASSERT_EQ(vice_feeds->size(), 1U);
+  EXPECT_EQ((*vice_feeds)[0].feed.name, "Vice Crypto Lab");
+  EXPECT_EQ((*vice_feeds)[0].owner_role, UserRole::Admin);
+  EXPECT_EQ((*vice_feeds)[0].feed.filter_expr, R"(icontains(title, "lattice"))");
+  EXPECT_EQ((*vice_feeds)[0].channel_name, "");
+
+  // Search by DSL rule content
+  auto by_rule = db->sync([&](Repository& repo) {
+    return repo.admin_list_feeds(std::nullopt, "has_tag(\"生活\")", 50, 0);
+  });
+  ASSERT_TRUE(by_rule.has_value());
+  ASSERT_EQ(by_rule->size(), 1U);
+  EXPECT_EQ((*by_rule)[0].feed.id, f_alice->id);
+  EXPECT_EQ((*by_rule)[0].owner_display_name, "Alice");
+  EXPECT_EQ((*by_rule)[0].owner_role, UserRole::User);
+  EXPECT_EQ((*by_rule)[0].channel_name, "战队主群");
+  EXPECT_TRUE((*by_rule)[0].webhook_is_shared);
+
+  // Admin get single feed + articles across users
+  auto rec = db->sync([&](Repository& repo) {
+    SeenArticle a;
+    a.feed_id = f_alice->id;
+    a.user_id = alice->id;
+    a.identity_key = "art-1";
+    a.content_hash = "h1";
+    a.article_url = "https://alice.example.com/p1";
+    a.raw_title = "Heap Note";
+    a.matched = true;
+    a.rendered_title = "[Alice] Heap Note";
+    a.first_seen_at = now;
+    a.last_seen_at = now;
+    return repo.record_article_and_enqueue_delivery(a, std::nullopt);
+  });
+  ASSERT_TRUE(rec.has_value());
+
+  auto got = db->sync([&](Repository& repo) { return repo.admin_get_feed(f_alice->id); });
+  ASSERT_TRUE(got.has_value() && got->has_value());
+  EXPECT_EQ((*got)->feed.title_expr, R"(`[Alice] ${title}`)");
+
+  auto arts = db->sync([&](Repository& repo) { return repo.admin_list_feed_articles(f_alice->id); });
+  ASSERT_TRUE(arts.has_value());
+  ASSERT_EQ(arts->size(), 1U);
+  EXPECT_EQ((*arts)[0].rendered_title, "[Alice] Heap Note");
+}
+
 }  // namespace
 }  // namespace rsscat::db
