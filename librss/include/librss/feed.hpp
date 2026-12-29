@@ -3,6 +3,7 @@
 #include <librss/types.hpp>
 
 #include <chrono>
+#include <flat_map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -30,6 +31,7 @@ struct Item {
     std::optional<std::string> source_url;
     std::optional<std::string> rights;
     std::vector<ExtensionNode> extensions;
+    std::vector<ExtensionAttribute> attributes;
 
     template <class Self>
     [[nodiscard]] auto* best_content(this Self& self) noexcept {
@@ -66,6 +68,8 @@ struct FeedMetadata {
     std::vector<Person> authors;
     std::vector<Category> categories;
     std::vector<ExtensionNode> extensions;
+    std::vector<ExtensionAttribute> attributes;
+    std::flat_map<std::string, std::string> namespaces;
 
     [[nodiscard]] std::optional<std::string_view> primary_link() const noexcept;
 

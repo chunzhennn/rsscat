@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,6 +36,7 @@ struct WebhookPayload {
   std::vector<std::string> tags;
   std::int64_t published_at = 0;
   std::int64_t delivered_at = 0;
+  std::map<std::string, std::string> custom_attributes;
 };
 
 struct RenderedBody {

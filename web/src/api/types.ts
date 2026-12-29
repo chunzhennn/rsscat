@@ -108,6 +108,7 @@ export interface Feed {
   filter_expr: string;
   title_expr: string;
   description_expr: string;
+  custom_namespaces?: Record<string, string>;
   is_seeded: boolean;
   next_fetch_at: number;
   last_fetch_at: number | null;
@@ -147,6 +148,7 @@ export interface FeedInput {
   filter_expr: string;
   title_expr: string;
   description_expr: string;
+  custom_namespaces?: Record<string, string>;
 }
 
 export interface FeedFetchSummary {
@@ -171,6 +173,7 @@ export interface SeenArticle {
   rendered_title: string;
   rendered_description: string;
   eval_error: string;
+  custom_attributes?: Record<string, string>;
   first_seen_at: number;
   last_seen_at: number;
 }
@@ -348,6 +351,8 @@ export interface DslPreviewItem {
   llm_calls?: number;
   fetched_article?: boolean;
   trace?: string[];
+  custom_attributes?: Record<string, string>;
+  detected_namespaces?: Record<string, string>;
 }
 
 export interface DslPreviewResponse {

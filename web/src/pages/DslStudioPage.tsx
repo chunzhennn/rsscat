@@ -6,6 +6,7 @@ import {
   BookOpen,
   CheckCircle2,
   Code2,
+  Copy,
   Filter,
   FlaskConical,
   Play,
@@ -13,14 +14,22 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Tags,
   XCircle,
 } from 'lucide-react';
 import { api, ApiError } from '@/api/client';
 import type { DslPreviewItem, DslValidationIssue } from '@/api/types';
 import { DslEditor, type DslEditorHandle } from '@/components/DslEditor';
+import {
+  NamespaceMapEditor,
+  nsMapToRows,
+  nsRowsToMap,
+  type NamespaceRow,
+} from '@/components/NamespaceMapEditor';
 import { ComicButton, PawPrintIcon, PawSwitch, StampBadge } from '@/components/ui';
 import {
   buildFunctionDocs,
+  CUSTOM_NS_GUIDE_SNIPPETS,
   DEFAULT_DESCRIPTION_MAX_CHARS,
   DSL_ARTICLE_VARS,
   DSL_CONSTANTS,
@@ -39,21 +48,48 @@ interface SamplePost {
   title: string;
   tagsText: string;
   summary: string;
+  customAttrsText: string;
 }
 
-type DocTab = 'examples' | 'vars' | 'syntax' | 'functions' | 'llm';
+type DocTab = 'examples' | 'vars' | 'syntax' | 'functions' | 'llm' | 'custom_ns';
 
 const SAMPLE_CTF_POST: SamplePost = {
   title: '强网杯 Web 反序列化 Writeup',
   tagsText: 'CTF, Web, Writeup',
   summary: '复现了本次比赛的一道 PHP 反序列化与绕过链题目，整理了完整的利用思路和 exp。',
+  customAttrsText: '',
 };
 
 const SAMPLE_LIFE_POST: SamplePost = {
   title: '周末和朋友吃火锅的日常碎碎念',
   tagsText: '生活, 日常',
   summary: '难得周末休息一天，打卡了学校旁边新开的火锅店，顺便拍了几张猫猫照片。',
+  customAttrsText: '',
 };
+
+const SAMPLE_SKIP_PUSH_POST: SamplePost = {
+  title: '个人随手记（已标 skip-push）',
+  tagsText: '随笔',
+  summary: '这是一篇在 RSS/Atom 中带有 rsscat:skip-push="true" 自定义属性的文章，不应该推送到战队群。',
+  customAttrsText: 'rsscat:skip-push=true',
+};
+
+function parseSampleAttrsText(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of raw.split(/[\n,，]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) {
+      out[trimmed] = 'true';
+    } else {
+      const k = trimmed.slice(0, eqIdx).trim();
+      const v = trimmed.slice(eqIdx + 1).trim();
+      if (k) out[k] = v;
+    }
+  }
+  return out;
+}
 
 const ACTIVE_FIELD_LABELS: Record<'filter_expr' | 'title_expr' | 'description_expr', string> = {
   filter_expr: '筛选条件',
@@ -67,6 +103,7 @@ const DOC_TABS: Array<{ id: DocTab; label: string }> = [
   { id: 'syntax', label: '运算符与语法' },
   { id: 'functions', label: '内置函数' },
   { id: 'llm', label: 'LLM 摘要与过滤' },
+  { id: 'custom_ns', label: '自定义 NS 与属性' },
 ];
 
 export const DslStudioPage: React.FC = () => {
@@ -80,6 +117,9 @@ export const DslStudioPage: React.FC = () => {
   const [titleExpr, setTitleExpr] = useState('');
   const [descExpr, setDescExpr] = useState('');
   const [showStyleSection, setShowStyleSection] = useState(false);
+  const [showNsSection, setShowNsSection] = useState(false);
+  const [nsRows, setNsRows] = useState<NamespaceRow[]>([]);
+  const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
   const [activeField, setActiveField] = useState<'filter_expr' | 'title_expr' | 'description_expr'>(
     'filter_expr',
   );
@@ -164,6 +204,9 @@ export const DslStudioPage: React.FC = () => {
       setFilterExpr(found.filter_expr);
       setTitleExpr(found.title_expr);
       setDescExpr(found.description_expr);
+      const nsEntries = nsMapToRows(found.custom_namespaces);
+      setNsRows(nsEntries);
+      setShowNsSection(nsEntries.length > 0);
       setShowStyleSection(Boolean(found.title_expr.trim() || found.description_expr.trim()));
       setPreviewSource('feed');
       say('think', `已打开「${found.name}」的过滤规则，可以先在右边拿最近文章试跑看看~`);
@@ -212,6 +255,7 @@ export const DslStudioPage: React.FC = () => {
 
   const previewMutation = useMutation({
     mutationFn: async () => {
+      const nsMap = nsRowsToMap(nsRows);
       const payload: Parameters<typeof api.previewDsl>[0] = {
         filter_expr: filterExpr,
         title_expr: titleExpr,
@@ -219,6 +263,9 @@ export const DslStudioPage: React.FC = () => {
         dry_run_llm: fastPreview,
         max_items: maxItems,
       };
+      if (selectedFeedId || Object.keys(nsMap).length > 0) {
+        payload.custom_namespaces = nsMap;
+      }
       if (previewSource === 'feed' && selectedFeedId) {
         payload.feed_id = selectedFeedId;
       } else if (previewSource === 'url' && customFeedUrl.trim()) {
@@ -228,6 +275,7 @@ export const DslStudioPage: React.FC = () => {
           .split(/[,，\s]+/)
           .map((t) => t.trim())
           .filter(Boolean);
+        const attrs = parseSampleAttrsText(samplePost.customAttrsText);
         payload.article = {
           title: samplePost.title,
           link: 'https://blog.example.com/posts/sample',
@@ -235,6 +283,7 @@ export const DslStudioPage: React.FC = () => {
           plain_content: samplePost.summary,
           author: 'Team Member',
           tags,
+          ...(Object.keys(attrs).length > 0 ? { attrs } : {}),
           feed: {
             title: feeds.find((f) => f.id === selectedFeedId)?.name || '我的博客',
             url: 'https://blog.example.com/atom.xml',
@@ -273,6 +322,7 @@ export const DslStudioPage: React.FC = () => {
         filter_expr: filterExpr,
         title_expr: titleExpr,
         description_expr: descExpr,
+        custom_namespaces: nsRowsToMap(nsRows),
       });
     },
     onSuccess: (res) => {
@@ -352,6 +402,36 @@ export const DslStudioPage: React.FC = () => {
       setDescExpr(
         `llm_abstract_with("${firstPreset.name}", title, try_fetch_article() ?? plain_content)`,
       );
+    }
+  };
+
+  const detectedNamespaces = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const item of previewResults) {
+      if (!item.detected_namespaces) continue;
+      for (const [k, v] of Object.entries(item.detected_namespaces)) {
+        out[k] = v;
+      }
+    }
+    return out;
+  }, [previewResults]);
+
+  const applySkipPushChip = () => {
+    const trimmed = filterExpr.trim();
+    if (!trimmed) {
+      setFilterExpr('not attr_bool("skip-push")');
+    } else if (!trimmed.includes('skip-push')) {
+      setFilterExpr(`not attr_bool("skip-push") and (${trimmed})`);
+    }
+  };
+
+  const handleCopySnippet = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+      setCopiedSnippetId(id);
+      window.setTimeout(() => setCopiedSnippetId((curr) => (curr === id ? null : curr)), 2000);
+    } catch {
+      // Clipboard may be unavailable in test or non-HTTPS environments
     }
   };
 
@@ -511,6 +591,13 @@ export const DslStudioPage: React.FC = () => {
                 >
                   + 只推 CTF / Writeup
                 </button>
+                <button
+                  type="button"
+                  onClick={applySkipPushChip}
+                  className="text-[11px] px-2.5 py-0.5 rounded-full bg-matcha-soft/80 hover:bg-matcha-soft border border-cocoa/50 cursor-pointer"
+                >
+                  + 跳过 skip-push 文章
+                </button>
               </div>
             </div>
             <p className="text-xs text-latte mb-2.5 leading-relaxed">
@@ -626,6 +713,34 @@ export const DslStudioPage: React.FC = () => {
               </div>
             )}
           </div>
+
+          {/* Collapsible Optional Custom XML Namespace Mapping */}
+          <div className="comic-card bg-paper p-4 space-y-3">
+            <button
+              type="button"
+              onClick={() => setShowNsSection((v) => !v)}
+              className="w-full flex items-center justify-between text-left cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <Tags className="w-4 h-4 text-latte" />
+                <span className="font-display font-bold text-sm text-cocoa">
+                  自定义 XML 命名空间映射（xmlns，选填）
+                </span>
+                {Object.keys(nsRowsToMap(nsRows)).length > 0 && (
+                  <StampBadge tone="matcha">
+                    已配置 {Object.keys(nsRowsToMap(nsRows)).length} 个
+                  </StampBadge>
+                )}
+              </div>
+              <span className="text-xs text-latte">{showNsSection ? '收起' : '展开'}</span>
+            </button>
+
+            {showNsSection && (
+              <div className="pt-3 border-t-2 border-dashed border-warm">
+                <NamespaceMapEditor rows={nsRows} onChange={setNsRows} />
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Right column: Live preview */}
@@ -718,6 +833,13 @@ export const DslStudioPage: React.FC = () => {
                   >
                     生活日常示例
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setSamplePost(SAMPLE_SKIP_PUSH_POST)}
+                    className="px-2.5 py-0.5 rounded-full text-[11px] border border-cocoa bg-adzuki-soft/80 hover:bg-adzuki-soft text-cocoa font-semibold cursor-pointer"
+                  >
+                    带 skip-push 示例
+                  </button>
                 </div>
 
                 <div>
@@ -746,6 +868,19 @@ export const DslStudioPage: React.FC = () => {
                     className="comic-input w-full text-xs"
                     value={samplePost.summary}
                     onChange={(e) => setSamplePost({ ...samplePost, summary: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-latte mb-1">
+                    自定义 XML 属性（选填，key=value）
+                  </label>
+                  <input
+                    className="comic-input w-full text-xs font-mono"
+                    value={samplePost.customAttrsText}
+                    onChange={(e) =>
+                      setSamplePost({ ...samplePost, customAttrsText: e.target.value })
+                    }
+                    placeholder="例如：rsscat:skip-push=true, rsscat:topic=web"
                   />
                 </div>
               </div>
@@ -800,6 +935,20 @@ export const DslStudioPage: React.FC = () => {
             {/* Preview result cards */}
             {previewResults.length > 0 && (
               <div className="space-y-3 pt-2 border-t-2 border-dashed border-warm">
+                {Object.keys(detectedNamespaces).length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-matcha-soft/50 border border-cocoa/30 px-3 py-2 text-[11px] text-cocoa">
+                    <span className="font-bold">已识别 XML 命名空间：</span>
+                    {Object.entries(detectedNamespaces).map(([pfx, uri]) => (
+                      <code
+                        key={pfx}
+                        className="font-mono bg-paper px-1.5 py-0.5 rounded border border-latte-light break-all"
+                      >
+                        xmlns:{pfx}="{uri}"
+                      </code>
+                    ))}
+                  </div>
+                )}
+
                 {previewResults.map((item, idx) => (
                   <div
                     key={idx}
@@ -817,6 +966,24 @@ export const DslStudioPage: React.FC = () => {
                         <StampBadge tone="warm">已过滤，不推群</StampBadge>
                       )}
                     </div>
+
+                    {item.custom_attributes && Object.keys(item.custom_attributes).length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {Object.entries(item.custom_attributes).map(([k, v]) => (
+                          <button
+                            key={k}
+                            type="button"
+                            title="点击插入过滤条件"
+                            onClick={() =>
+                              insertIntoField('filter_expr', `not attr_bool("${k}")`)
+                            }
+                            className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono bg-butter-soft/80 hover:bg-butter border border-cocoa/40 text-cocoa cursor-pointer transition-colors"
+                          >
+                            {k}="{v}"
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
                     {!item.ok ? (
                       <div className="text-xs text-[#8F2F36] bg-adzuki-soft rounded-xl p-2">
@@ -1099,7 +1266,7 @@ export const DslStudioPage: React.FC = () => {
             <div className="space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                 <div className="flex flex-wrap gap-1.5">
-                  {(['all', 'match', 'transform', 'fetch', 'llm'] as const).map((cat) => (
+                  {(['all', 'match', 'attr', 'transform', 'fetch', 'llm'] as const).map((cat) => (
                     <button
                       key={cat}
                       type="button"
@@ -1332,6 +1499,69 @@ export const DslStudioPage: React.FC = () => {
                 <div>
                   • <strong>预览调试：</strong>规则里包含 <code className="font-mono">llm_*</code> 时，右侧「效果预览」会自动出现「快速预览模式」开关；开启时跳过真实模型调用快速校验语法，关闭后可预览真实摘要效果。
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* Tab 6: Custom XML Namespaces & Attributes Guide */}
+          {docTab === 'custom_ns' && (
+            <div className="space-y-4">
+              <div className="text-xs text-latte leading-relaxed bg-cream/70 border border-latte-light/80 rounded-2xl p-3 space-y-1">
+                <div>
+                  在 Hugo / Hexo / Astro 的 <code className="font-mono text-cocoa">atom.xml</code> 或{' '}
+                  <code className="font-mono text-cocoa">rss.xml</code> 模板中声明自定义命名空间{' '}
+                  <code className="font-mono text-cocoa">xmlns:rsscat="https://rsscat.buptmerak.cn/ns"</code>{' '}
+                  后，即可通过 <code className="font-mono text-cocoa">rsscat:skip-push="true"</code>{' '}
+                  属性或 <code className="font-mono text-cocoa">&lt;rsscat:skip-push/&gt;</code>{' '}
+                  扩展标签精准控制单篇文章不推群。
+                </div>
+                <div>
+                  推荐规则：<code className="font-mono text-cocoa">not attr_bool("skip-push")</code>
+                  （未标记或值为 <code className="font-mono text-cocoa">false</code>/<code className="font-mono text-cocoa">0</code>{' '}
+                  时正常推送；为 <code className="font-mono text-cocoa">true</code>/<code className="font-mono text-cocoa">1</code>/自闭合空标签时自动跳过）。
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {CUSTOM_NS_GUIDE_SNIPPETS.map((snippet) => (
+                  <div
+                    key={snippet.id}
+                    className="rounded-2xl border-2 border-latte-light bg-cream/60 p-4 flex flex-col justify-between gap-3"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-display font-bold text-sm text-cocoa">
+                          {snippet.title}
+                        </div>
+                        <StampBadge tone="matcha">{snippet.badge}</StampBadge>
+                      </div>
+                      <p className="text-xs text-latte leading-relaxed">{snippet.desc}</p>
+                      <pre className="rounded-xl bg-paper border border-latte-light/80 p-3 text-[11px] font-mono text-cocoa overflow-x-auto whitespace-pre">
+                        {snippet.xml}
+                      </pre>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleCopySnippet(snippet.id, snippet.xml)}
+                        className="inline-flex items-center gap-1 px-3 py-1 rounded-full border border-cocoa bg-paper hover:bg-butter-soft text-xs font-semibold text-cocoa cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>{copiedSnippetId === snippet.id ? '已复制 XML' : '复制 XML 示例'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFilterExpr(snippet.filter_expr);
+                          say('happy', '已填入 skip-push 过滤规则，可在右侧试跑验证~', 4000);
+                        }}
+                        className="px-3 py-1 rounded-full border-2 border-cocoa bg-butter-soft hover:bg-butter text-xs font-bold text-cocoa cursor-pointer"
+                      >
+                        一键填入规则
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           )}

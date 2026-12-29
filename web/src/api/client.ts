@@ -190,6 +190,7 @@ export const api = {
     max_items?: number;
     feed_id?: number;
     feed_url?: string;
+    custom_namespaces?: Record<string, string>;
     article?: Record<string, unknown>;
   }) {
     return apiRequest<DslPreviewResponse>('/api/v1/dsl/preview', {

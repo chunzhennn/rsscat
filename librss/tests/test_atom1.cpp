@@ -126,3 +126,42 @@ TEST(Atom1Test, ExternalContentSrcAndStrictValidation) {
     ASSERT_FALSE(bad.has_value());
     EXPECT_EQ(bad.error().code, librss::ErrorCode::MissingRequiredField);
 }
+
+TEST(Atom1Test, ParsesCustomAttributesAndExcludesStructuralXmlBaseAndVersion) {
+    const auto rich_xml = load_fixture("atom1_rich.xml");
+    auto rich = librss::parse(rich_xml);
+    ASSERT_TRUE(rich.has_value());
+    EXPECT_TRUE(rich->attributes.empty());
+    ASSERT_EQ(rich->items.size(), 1U);
+    EXPECT_TRUE(rich->items[0].attributes.empty());
+
+    const std::string xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:my="https://alice.blog/ns" my:tier="team">
+  <id>urn:atom:custom</id>
+  <title>Custom Atom</title>
+  <updated>2026-12-02T00:00:00Z</updated>
+  <entry my:skip-push="true" xml:base="posts/">
+    <id>urn:atom:custom:1</id>
+    <title>Draft</title>
+    <updated>2026-12-02T00:00:00Z</updated>
+    <my:skip-push/>
+  </entry>
+</feed>)";
+
+    auto parsed = librss::parse(xml);
+    ASSERT_TRUE(parsed.has_value()) << librss::format_error(parsed.error());
+    ASSERT_TRUE(parsed->namespaces.contains("my"));
+    EXPECT_EQ(parsed->namespaces.at("my"), "https://alice.blog/ns");
+    ASSERT_EQ(parsed->attributes.size(), 1U);
+    EXPECT_EQ(parsed->attributes[0].raw_name, "my:tier");
+    EXPECT_EQ(parsed->attributes[0].value, "team");
+
+    ASSERT_EQ(parsed->items.size(), 1U);
+    ASSERT_EQ(parsed->items[0].attributes.size(), 1U);
+    EXPECT_EQ(parsed->items[0].attributes[0].namespace_uri, "https://alice.blog/ns");
+    EXPECT_EQ(parsed->items[0].attributes[0].name, "skip-push");
+    EXPECT_EQ(parsed->items[0].attributes[0].value, "true");
+    ASSERT_EQ(parsed->items[0].extensions.size(), 1U);
+    EXPECT_EQ(parsed->items[0].extensions[0].name, "skip-push");
+    EXPECT_EQ(parsed->items[0].extensions[0].text, "");
+}

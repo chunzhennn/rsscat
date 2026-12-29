@@ -344,5 +344,101 @@ TEST(DatabaseTest, AdminCanInspectAllFeedsAndRulesAcrossUsersAndAdmins) {
   EXPECT_EQ((*arts)[0].rendered_title, "[Alice] Heap Note");
 }
 
+TEST(DatabaseTest, MigrationV4PersistsCustomNamespacesAndArticleAttributes) {
+  auto db_res = Database::open(":memory:");
+  ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+  auto db = *db_res;
+  const auto now = time_util::now_epoch_sec();
+
+  auto alice = db->sync([&](Repository& repo) {
+    return repo.upsert_oauth_user("https://idp", "sub-ns", "ns@ex.com", "Alice", "", true, now);
+  });
+  ASSERT_TRUE(alice.has_value());
+
+  auto wh = db->sync([&](Repository& repo) {
+    Webhook w;
+    w.user_id = alice->id;
+    w.name = "Team Hook";
+    w.url = "https://hooks.example.com/team";
+    w.body_template = R"({"title":"{{title}}"})";
+    return repo.create_webhook(std::move(w));
+  });
+  ASSERT_TRUE(wh.has_value());
+
+  auto created = db->sync([&](Repository& repo) {
+    Feed f;
+    f.user_id = alice->id;
+    f.webhook_id = wh->id;
+    f.name = "Custom NS Blog";
+    f.feed_url = "https://alice.example.com/atom.xml";
+    f.interval_seconds = 600;
+    f.next_fetch_at = now;
+    f.custom_namespaces_json = R"({"rsscat":"https://rsscat.buptmerak.cn/ns"})";
+    return repo.create_feed(std::move(f));
+  });
+  ASSERT_TRUE(created.has_value());
+  EXPECT_EQ(created->custom_namespaces_json, R"({"rsscat":"https://rsscat.buptmerak.cn/ns"})");
+
+  auto due = db->sync([&](Repository& repo) { return repo.list_due_feeds(now, 10); });
+  ASSERT_TRUE(due.has_value());
+  ASSERT_EQ(due->size(), 1U);
+  EXPECT_EQ((*due)[0].custom_namespaces_json, R"({"rsscat":"https://rsscat.buptmerak.cn/ns"})");
+
+  Feed updated_in = *created;
+  updated_in.custom_namespaces_json = R"({"my":"https://alice.blog/ns"})";
+  auto updated = db->sync([&](Repository& repo) {
+    return repo.update_feed(alice->id, updated_in);
+  });
+  ASSERT_TRUE(updated.has_value() && updated->has_value());
+  EXPECT_EQ((*updated)->custom_namespaces_json, R"({"my":"https://alice.blog/ns"})");
+
+  auto admin_feed = db->sync([&](Repository& repo) { return repo.admin_get_feed(created->id); });
+  ASSERT_TRUE(admin_feed.has_value() && admin_feed->has_value());
+  EXPECT_EQ((*admin_feed)->feed.custom_namespaces_json, R"({"my":"https://alice.blog/ns"})");
+  EXPECT_EQ((*admin_feed)->owner_display_name, "Alice");
+  EXPECT_EQ((*admin_feed)->owner_email, "ns@ex.com");
+  EXPECT_EQ((*admin_feed)->channel_name, "Team Hook");
+
+  SeedArticleInput seed_item;
+  seed_item.identity_key = "seed-1";
+  seed_item.content_hash = "h-seed";
+  seed_item.article_url = "https://alice.example.com/old";
+  seed_item.raw_title = "Old Entry";
+  seed_item.custom_attributes_json = R"({"rsscat:skip-push":"true"})";
+  ASSERT_TRUE(db->sync([&](Repository& repo) {
+    return repo.seed_articles_batch(created->id, alice->id, std::span(&seed_item, 1), now);
+  }).has_value());
+
+  SeenArticle art;
+  art.feed_id = created->id;
+  art.user_id = alice->id;
+  art.identity_key = "art-2";
+  art.content_hash = "h-2";
+  art.article_url = "https://alice.example.com/new";
+  art.raw_title = "New Entry";
+  art.matched = false;
+  art.first_seen_at = now + 1;
+  art.last_seen_at = now + 1;
+  art.custom_attributes_json = R"({"my:skip-push":"true","topic":"life"})";
+  ASSERT_TRUE(db->sync([&](Repository& repo) {
+    return repo.record_article_and_enqueue_delivery(art, std::nullopt);
+  }).has_value());
+
+  auto user_arts = db->sync([&](Repository& repo) {
+    return repo.list_feed_articles(alice->id, created->id, 10, 0);
+  });
+  ASSERT_TRUE(user_arts.has_value());
+  ASSERT_EQ(user_arts->size(), 2U);
+  EXPECT_EQ((*user_arts)[0].custom_attributes_json, R"({"my:skip-push":"true","topic":"life"})");
+  EXPECT_EQ((*user_arts)[1].custom_attributes_json, R"({"rsscat:skip-push":"true"})");
+
+  auto admin_arts = db->sync([&](Repository& repo) {
+    return repo.admin_list_feed_articles(created->id, 10, 0);
+  });
+  ASSERT_TRUE(admin_arts.has_value());
+  ASSERT_EQ(admin_arts->size(), 2U);
+  EXPECT_EQ((*admin_arts)[0].custom_attributes_json, R"({"my:skip-push":"true","topic":"life"})");
+}
+
 }  // namespace
 }  // namespace rsscat::db

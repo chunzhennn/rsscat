@@ -59,3 +59,39 @@ TEST(Rdf1Test, StreamParsingWorks) {
     EXPECT_EQ(meta->title->value, "RDF Classic Feed");
     EXPECT_EQ(items.size(), 2U);
 }
+
+TEST(Rdf1Test, RetainsCustomAttributesWithoutRdfAbout) {
+    const auto sample = load_fixture("rdf1_sample.xml");
+    auto parsed_sample = librss::parse(sample);
+    ASSERT_TRUE(parsed_sample.has_value());
+    EXPECT_TRUE(parsed_sample->attributes.empty());
+    ASSERT_EQ(parsed_sample->items.size(), 2U);
+    EXPECT_TRUE(parsed_sample->items[0].attributes.empty());
+
+    const std::string xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF
+    xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    xmlns="http://purl.org/rss/1.0/"
+    xmlns:my="https://alice.blog/ns">
+  <channel rdf:about="https://rdf.example.org/" my:tier="team">
+    <title>RDF Custom</title>
+    <link>https://rdf.example.org/</link>
+    <description>Demo</description>
+  </channel>
+  <item rdf:about="https://rdf.example.org/1" my:skip-push="true">
+    <title>Item 1</title>
+    <link>https://rdf.example.org/1</link>
+    <description>D1</description>
+  </item>
+</rdf:RDF>)";
+
+    auto parsed = librss::parse(xml);
+    ASSERT_TRUE(parsed.has_value()) << librss::format_error(parsed.error());
+    ASSERT_EQ(parsed->attributes.size(), 1U);
+    EXPECT_EQ(parsed->attributes[0].raw_name, "my:tier");
+    ASSERT_EQ(parsed->items.size(), 1U);
+    ASSERT_EQ(parsed->items[0].attributes.size(), 1U);
+    EXPECT_EQ(parsed->items[0].attributes[0].raw_name, "my:skip-push");
+    EXPECT_EQ(parsed->items[0].attributes[0].namespace_uri, "https://alice.blog/ns");
+    EXPECT_EQ(parsed->items[0].attributes[0].value, "true");
+}

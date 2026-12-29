@@ -21,6 +21,9 @@ void parse_rdf1_channel(const xml::XmlElement& channel,
                         std::vector<std::string>& out_seq_order,
                         const ParseOptions& options,
                         const DiagnosticSink& diag) {
+    append_declared_namespaces(channel.declared_namespaces, meta, options);
+    append_feed_custom_attributes(channel.attributes, FeedFormat::Rss1, meta, options);
+
     if (const auto about = channel.attr_ns(xml::ns::kRdf, "about");
         about && !trim_ascii(*about).empty()) {
         meta.id = resolve_href(*about, channel.base_url, options);
@@ -109,6 +112,7 @@ Item parse_rdf1_item(const xml::XmlElement& elem,
                      const ParseOptions& options,
                      const DiagnosticSink& diag) {
     Item item{};
+    append_item_custom_attributes(elem.attributes, FeedFormat::Rss1, item, options);
     if (const auto about = elem.attr_ns(xml::ns::kRdf, "about");
         about && !trim_ascii(*about).empty()) {
         const auto resolved = resolve_href(*about, elem.base_url, options);
@@ -153,6 +157,8 @@ std::expected<Feed, Error> parse_rdf1_document(const xml::XmlElement& root,
                                                const DiagnosticSink& diag) {
     Feed feed{};
     feed.format = FeedFormat::Rss1;
+    append_declared_namespaces(root.declared_namespaces, feed, options);
+    append_feed_custom_attributes(root.attributes, FeedFormat::Rss1, feed, options);
     std::vector<std::string> seq_order;
     bool found_channel = false;
 

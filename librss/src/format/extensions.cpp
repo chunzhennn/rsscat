@@ -3,6 +3,7 @@
 #include "date/datetime.hpp"
 #include "text_utils.hpp"
 #include "url.hpp"
+#include "xml/entities.hpp"
 
 #include <format>
 
@@ -288,14 +289,278 @@ ExtensionNode to_extension_node(const xml::XmlElement& elem) {
     node.prefix = elem.prefix;
     node.name = elem.local_name;
     node.text = elem.text();
+    node.ns_attributes.reserve(elem.attributes.size());
     for (const auto& a : elem.attributes) {
         node.attributes.insert_or_assign(a.raw_name, a.value);
+        node.ns_attributes.push_back(to_extension_attribute(a));
     }
     node.children.reserve(elem.children.size());
     for (const auto& child : elem.children) {
         node.children.push_back(to_extension_node(child));
     }
     return node;
+}
+
+ExtensionAttribute to_extension_attribute(const xml::XmlAttribute& a) {
+    return ExtensionAttribute{
+        .namespace_uri = a.namespace_uri,
+        .prefix = a.prefix,
+        .name = a.local_name,
+        .raw_name = a.raw_name,
+        .value = a.value,
+    };
+}
+
+void append_declared_namespaces(std::span<const std::pair<std::string, std::string>> decls,
+                                FeedMetadata& meta,
+                                const ParseOptions& options) {
+    if (!options.preserve_extensions) {
+        return;
+    }
+    for (const auto& [prefix, uri] : decls) {
+        if (!prefix.empty()) {
+            meta.namespaces.insert_or_assign(prefix, uri);
+        }
+    }
+}
+
+void append_feed_custom_attributes(std::span<const xml::XmlAttribute> attrs,
+                                   FeedFormat fmt,
+                                   FeedMetadata& meta,
+                                   const ParseOptions& options) {
+    for (const auto& a : attrs) {
+        if (a.namespace_uri == xml::ns::kXml && a.local_name == "lang") {
+            const auto trimmed = trim_ascii(a.value);
+            if (!meta.language && !trimmed.empty()) {
+                meta.language = std::string{trimmed};
+            }
+            continue;
+        }
+        if ((a.namespace_uri == xml::ns::kXml && a.local_name == "base") ||
+            a.raw_name == "xml:base") {
+            continue;
+        }
+        if ((fmt == FeedFormat::Rss2 || fmt == FeedFormat::Atom1) && a.prefix.empty() &&
+            iequals_ascii(a.local_name, "version")) {
+            continue;
+        }
+        if (fmt == FeedFormat::Rss1 && a.namespace_uri == xml::ns::kRdf &&
+            a.local_name == "about") {
+            continue;
+        }
+        if (!options.preserve_extensions) {
+            continue;
+        }
+        ExtensionAttribute ext_attr = to_extension_attribute(a);
+        bool replaced = false;
+        for (auto& existing : meta.attributes) {
+            if (existing.raw_name == ext_attr.raw_name) {
+                existing = std::move(ext_attr);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            meta.attributes.push_back(std::move(ext_attr));
+        }
+    }
+}
+
+void append_item_custom_attributes(std::span<const xml::XmlAttribute> attrs,
+                                   FeedFormat fmt,
+                                   Item& item,
+                                   const ParseOptions& options) {
+    if (!options.preserve_extensions) {
+        return;
+    }
+    for (const auto& a : attrs) {
+        if ((a.namespace_uri == xml::ns::kXml && a.local_name == "base") ||
+            a.raw_name == "xml:base") {
+            continue;
+        }
+        if (fmt == FeedFormat::Rss1 && a.namespace_uri == xml::ns::kRdf &&
+            a.local_name == "about") {
+            continue;
+        }
+        item.attributes.push_back(to_extension_attribute(a));
+    }
+}
+
+namespace {
+
+void record_ns_candidate(std::string_view prefix,
+                         std::string_view uri,
+                         const std::flat_map<std::string, std::string>& fixed_root_ns,
+                         std::flat_map<std::string, std::string>& candidates) {
+    if (prefix.empty() || prefix == "xml" || prefix == "xmlns" || uri.empty()) {
+        return;
+    }
+    const std::string pfx_key{prefix};
+    if (fixed_root_ns.contains(pfx_key)) {
+        return;
+    }
+    if (const auto it = candidates.find(pfx_key); it != candidates.end()) {
+        if (!it->second.empty() && it->second != uri) {
+            it->second.clear(); // conflict: emit locally instead of hoisting to root
+        }
+    } else {
+        candidates.insert_or_assign(pfx_key, std::string{uri});
+    }
+}
+
+void collect_ext_ns_candidates(const ExtensionNode& node,
+                               const std::flat_map<std::string, std::string>& fixed_root_ns,
+                               std::flat_map<std::string, std::string>& candidates) {
+    record_ns_candidate(node.prefix, node.namespace_uri, fixed_root_ns, candidates);
+    for (const auto& a : node.ns_attributes) {
+        record_ns_candidate(a.prefix, a.namespace_uri, fixed_root_ns, candidates);
+    }
+    for (const auto& ch : node.children) {
+        collect_ext_ns_candidates(ch, fixed_root_ns, candidates);
+    }
+}
+
+void emit_attr_pair(std::string& out, std::string_view name, std::string_view value) {
+    out.push_back(' ');
+    out.append(name);
+    out.append("=\"");
+    out.append(xml::escape_xml_attr(value));
+    out.push_back('"');
+}
+
+} // namespace
+
+std::flat_map<std::string, std::string>
+collect_root_custom_namespaces(const Feed& feed,
+                               const std::flat_map<std::string, std::string>& fixed_root_ns,
+                               bool include_extensions) {
+    std::flat_map<std::string, std::string> candidates;
+    if (!include_extensions) {
+        return candidates;
+    }
+    for (const auto& [pfx, uri] : feed.namespaces) {
+        record_ns_candidate(pfx, uri, fixed_root_ns, candidates);
+    }
+    for (const auto& a : feed.attributes) {
+        record_ns_candidate(a.prefix, a.namespace_uri, fixed_root_ns, candidates);
+    }
+    for (const auto& ext : feed.extensions) {
+        collect_ext_ns_candidates(ext, fixed_root_ns, candidates);
+    }
+    for (const auto& item : feed.items) {
+        for (const auto& a : item.attributes) {
+            record_ns_candidate(a.prefix, a.namespace_uri, fixed_root_ns, candidates);
+        }
+        for (const auto& ext : item.extensions) {
+            collect_ext_ns_candidates(ext, fixed_root_ns, candidates);
+        }
+    }
+    std::flat_map<std::string, std::string> result;
+    for (const auto& [pfx, uri] : candidates) {
+        if (!uri.empty()) {
+            result.insert_or_assign(pfx, uri);
+        }
+    }
+    return result;
+}
+
+void append_element_custom_attributes(std::string& out,
+                                      std::span<const ExtensionAttribute> attrs,
+                                      const std::flat_map<std::string, std::string>& active_ns) {
+    std::flat_map<std::string, std::string> local_ns;
+    for (const auto& a : attrs) {
+        if (!a.prefix.empty() && a.prefix != "xml" && a.prefix != "xmlns" &&
+            !a.namespace_uri.empty()) {
+            const auto in_active = active_ns.find(a.prefix);
+            const auto in_local = local_ns.find(a.prefix);
+            const bool active_matches =
+                in_active != active_ns.end() && in_active->second == a.namespace_uri;
+            const bool local_matches =
+                in_local != local_ns.end() && in_local->second == a.namespace_uri;
+            if (!active_matches && !local_matches && in_local == local_ns.end()) {
+                emit_attr_pair(out, std::format("xmlns:{}", a.prefix), a.namespace_uri);
+                local_ns.insert_or_assign(a.prefix, a.namespace_uri);
+            }
+        }
+        const std::string qname =
+            !a.raw_name.empty()
+                ? a.raw_name
+                : (a.prefix.empty() ? a.name : std::format("{}:{}", a.prefix, a.name));
+        if (!qname.empty()) {
+            emit_attr_pair(out, qname, a.value);
+        }
+    }
+}
+
+void append_extension_opening_attrs(std::string& out,
+                                    const ExtensionNode& node,
+                                    const std::flat_map<std::string, std::string>& active_ns,
+                                    std::flat_map<std::string, std::string>& child_ns_out) {
+    child_ns_out = active_ns;
+    std::flat_map<std::string, std::string> emitted_xmlns;
+
+    for (const auto& [k, v] : node.attributes) {
+        if (k == "xmlns") {
+            emitted_xmlns.insert_or_assign("", v);
+        } else if (k.starts_with("xmlns:") && k.size() > 6U) {
+            const std::string pfx = k.substr(6U);
+            emitted_xmlns.insert_or_assign(pfx, v);
+            child_ns_out.insert_or_assign(pfx, v);
+        }
+    }
+
+    auto maybe_emit_xmlns = [&](std::string_view pfx, std::string_view uri) {
+        if (uri.empty() || pfx == "xml" || pfx == "xmlns") {
+            return;
+        }
+        const std::string pfx_key{pfx};
+        if (emitted_xmlns.contains(pfx_key)) {
+            return;
+        }
+        if (!pfx_key.empty()) {
+            if (const auto it = child_ns_out.find(pfx_key);
+                it != child_ns_out.end() && it->second == uri) {
+                return;
+            }
+            emit_attr_pair(out, std::format("xmlns:{}", pfx_key), uri);
+            emitted_xmlns.insert_or_assign(pfx_key, std::string{uri});
+            child_ns_out.insert_or_assign(pfx_key, std::string{uri});
+        } else {
+            emit_attr_pair(out, "xmlns", uri);
+            emitted_xmlns.insert_or_assign("", std::string{uri});
+        }
+    };
+
+    if (!node.namespace_uri.empty()) {
+        maybe_emit_xmlns(node.prefix, node.namespace_uri);
+    }
+
+    if (node.ns_attributes.empty()) {
+        for (const auto& [k, v] : node.attributes) {
+            emit_attr_pair(out, k, v);
+        }
+        return;
+    }
+
+    std::flat_map<std::string, unsigned char> seen_raw_keys;
+    for (const auto& a : node.ns_attributes) {
+        if (!a.prefix.empty()) {
+            maybe_emit_xmlns(a.prefix, a.namespace_uri);
+        }
+        const std::string qname =
+            !a.raw_name.empty()
+                ? a.raw_name
+                : (a.prefix.empty() ? a.name : std::format("{}:{}", a.prefix, a.name));
+        if (!qname.empty()) {
+            emit_attr_pair(out, qname, a.value);
+            seen_raw_keys.insert_or_assign(qname, static_cast<unsigned char>(1));
+        }
+    }
+    for (const auto& [k, v] : node.attributes) {
+        if (!seen_raw_keys.contains(k)) {
+            emit_attr_pair(out, k, v);
+        }
+    }
 }
 
 bool apply_feed_extension(const xml::XmlElement& child,

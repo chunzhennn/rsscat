@@ -38,6 +38,319 @@ std::string trim_str(std::string_view s) {
   return std::string(s);
 }
 
+bool is_standard_feed_ns(std::string_view uri) noexcept {
+  static constexpr std::string_view kStandardFeedNsUris[] = {
+      "http://www.w3.org/XML/1998/namespace",
+      "http://www.w3.org/2005/Atom",
+      "http://purl.org/atom/ns#",
+      "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+      "http://purl.org/rss/1.0/",
+      "http://purl.org/dc/elements/1.1/",
+      "http://purl.org/rss/1.0/modules/content/",
+      "http://search.yahoo.com/mrss/",
+      "https://search.yahoo.com/mrss/",
+      "http://www.itunes.com/dtds/podcast-1.0.dtd",
+      "http://www.w3.org/1999/xhtml",
+  };
+  for (const auto known : kStandardFeedNsUris) {
+    if (uri == known) return true;
+  }
+  return false;
+}
+
+void record_nonstandard_ns(std::string_view prefix,
+                           std::string_view uri,
+                           std::map<std::string, std::string>& out_ns) {
+  if (!prefix.empty() && !uri.empty() && !is_standard_feed_ns(uri)) {
+    out_ns.insert_or_assign(std::string(prefix), std::string(uri));
+  }
+}
+
+void extract_custom_attrs(const std::vector<librss::ExtensionAttribute>& attrs,
+                          const std::vector<librss::ExtensionNode>& extensions,
+                          std::vector<CustomAttrEntry>& out_entries,
+                          std::map<std::string, std::string>& out_ns) {
+  for (const auto& a : attrs) {
+    std::string val = trim_str(a.value);
+    const bool is_flag = val.empty();
+    out_entries.push_back(CustomAttrEntry{
+        .namespace_uri = a.namespace_uri,
+        .prefix = a.prefix,
+        .local_name = a.name,
+        .value = std::move(val),
+        .is_flag = is_flag,
+    });
+    record_nonstandard_ns(a.prefix, a.namespace_uri, out_ns);
+  }
+
+  for (const auto& ext : extensions) {
+    record_nonstandard_ns(ext.prefix, ext.namespace_uri, out_ns);
+    std::string trimmed = trim_str(ext.text);
+    const bool has_single_value_attr =
+        trimmed.empty() && ext.children.empty() && ext.ns_attributes.size() == 1U &&
+        ext.ns_attributes[0].prefix.empty() && ext.ns_attributes[0].name == "value";
+    if (has_single_value_attr) {
+      std::string attr_val = trim_str(ext.ns_attributes[0].value);
+      const bool is_flag = attr_val.empty();
+      out_entries.push_back(CustomAttrEntry{
+          .namespace_uri = ext.namespace_uri,
+          .prefix = ext.prefix,
+          .local_name = ext.name,
+          .value = std::move(attr_val),
+          .is_flag = is_flag,
+      });
+    } else if (ext.children.empty() || !trimmed.empty()) {
+      const bool is_flag =
+          trimmed.empty() && ext.children.empty() && ext.ns_attributes.empty();
+      out_entries.push_back(CustomAttrEntry{
+          .namespace_uri = ext.namespace_uri,
+          .prefix = ext.prefix,
+          .local_name = ext.name,
+          .value = std::move(trimmed),
+          .is_flag = is_flag,
+      });
+    }
+
+    for (const auto& sa : ext.ns_attributes) {
+      record_nonstandard_ns(sa.prefix, sa.namespace_uri, out_ns);
+      std::string val = trim_str(sa.value);
+      const bool is_flag = val.empty();
+      out_entries.push_back(CustomAttrEntry{
+          .namespace_uri = sa.namespace_uri.empty() ? ext.namespace_uri : sa.namespace_uri,
+          .prefix = sa.prefix.empty() ? ext.prefix : sa.prefix,
+          .local_name = sa.name,
+          .value = std::move(val),
+          .parent_element = ext.name,
+          .parent_prefix = ext.prefix,
+          .parent_ns_uri = ext.namespace_uri,
+          .is_flag = is_flag,
+      });
+    }
+
+    for (const auto& sub : ext.children) {
+      record_nonstandard_ns(sub.prefix, sub.namespace_uri, out_ns);
+      std::string sub_val = trim_str(sub.text);
+      const bool is_flag =
+          sub_val.empty() && sub.children.empty() && sub.ns_attributes.empty();
+      out_entries.push_back(CustomAttrEntry{
+          .namespace_uri = sub.namespace_uri,
+          .prefix = sub.prefix,
+          .local_name = sub.name,
+          .value = std::move(sub_val),
+          .parent_element = ext.name,
+          .parent_prefix = ext.prefix,
+          .parent_ns_uri = ext.namespace_uri,
+          .is_flag = is_flag,
+      });
+    }
+  }
+}
+
+std::string build_uri_alias(const std::map<std::string, std::string>& alias_to_uri,
+                            std::string_view uri) {
+  if (uri.empty()) return {};
+  for (const auto& [alias, mapped_uri] : alias_to_uri) {
+    if (mapped_uri == uri) return alias;
+  }
+  return {};
+}
+
+std::string canonical_attr_key(const CustomAttrEntry& entry,
+                               const std::map<std::string, std::string>& alias_to_uri) {
+  if (!entry.parent_element.empty()) {
+    const std::string alias = build_uri_alias(alias_to_uri, entry.parent_ns_uri);
+    const std::string_view pfx = !alias.empty() ? std::string_view(alias)
+                                                : std::string_view(entry.parent_prefix);
+    if (!pfx.empty()) {
+      return std::string(pfx) + ":" + entry.parent_element + "@" + entry.local_name;
+    }
+    return entry.parent_element + "@" + entry.local_name;
+  }
+  const std::string alias = build_uri_alias(alias_to_uri, entry.namespace_uri);
+  const std::string_view pfx = !alias.empty() ? std::string_view(alias)
+                                              : std::string_view(entry.prefix);
+  if (!pfx.empty()) {
+    return std::string(pfx) + ":" + entry.local_name;
+  }
+  return entry.local_name;
+}
+
+std::string entry_display_value(const CustomAttrEntry& entry) {
+  if (entry.is_flag && entry.value.empty()) return "true";
+  return entry.value;
+}
+
+bool eval_attr_bool(const CustomAttrEntry* entry) noexcept {
+  if (!entry) return false;
+  const std::string low = to_lower_ascii(trim_str(entry->value));
+  if (low.empty()) return true;  // self-closing flag element or empty bool attribute
+  if (low == "false" || low == "0" || low == "no" || low == "off" || low == "n") {
+    return false;
+  }
+  return true;
+}
+
+std::vector<const CustomAttrEntry*> filter_by_ns(
+    const std::vector<const CustomAttrEntry*>& candidates,
+    const std::map<std::string, std::string>& alias_to_uri,
+    std::string_view ns_or_alias,
+    bool match_parent_ns) {
+  auto get_uri = [&](const CustomAttrEntry& e) -> std::string_view {
+    return (match_parent_ns && !e.parent_element.empty()) ? std::string_view(e.parent_ns_uri)
+                                                          : std::string_view(e.namespace_uri);
+  };
+  auto get_pfx = [&](const CustomAttrEntry& e) -> std::string_view {
+    return (match_parent_ns && !e.parent_element.empty()) ? std::string_view(e.parent_prefix)
+                                                          : std::string_view(e.prefix);
+  };
+
+  std::vector<const CustomAttrEntry*> out;
+  // Case 2a: explicitly empty namespace means unnamespaced only
+  if (ns_or_alias.empty()) {
+    for (const auto* e : candidates) {
+      if (get_uri(*e).empty() && get_pfx(*e).empty()) out.push_back(e);
+    }
+    return out;
+  }
+
+  // Case 2b: configured alias -> URI lookup
+  if (const auto it = alias_to_uri.find(std::string(ns_or_alias)); it != alias_to_uri.end()) {
+    const std::string_view target_uri = it->second;
+    for (const auto* e : candidates) {
+      if (get_uri(*e) == target_uri) out.push_back(e);
+    }
+    if (!out.empty()) return out;
+    for (const auto* e : candidates) {
+      if (get_uri(*e).empty() && get_pfx(*e) == ns_or_alias) out.push_back(e);
+    }
+    return out;
+  }
+
+  // Case 2c: direct URI match first, then raw prefix fallback
+  for (const auto* e : candidates) {
+    if (get_uri(*e) == ns_or_alias) out.push_back(e);
+  }
+  if (!out.empty()) return out;
+  for (const auto* e : candidates) {
+    if (get_pfx(*e) == ns_or_alias) out.push_back(e);
+  }
+  return out;
+}
+
+std::vector<const CustomAttrEntry*> find_custom_attrs(
+    const std::vector<CustomAttrEntry>& entries,
+    const std::map<std::string, std::string>& alias_to_uri,
+    std::optional<std::string_view> ns_arg,
+    std::string_view key_arg) {
+  std::vector<const CustomAttrEntry*> out;
+  if (key_arg.empty() && !ns_arg.has_value()) return out;
+
+  // 1-arg special notations: Clark {uri}local or QName prefix:local
+  if (!ns_arg.has_value()) {
+    if (key_arg.starts_with('{')) {
+      if (const auto close = key_arg.find('}'); close != std::string_view::npos) {
+        const auto uri = key_arg.substr(1, close - 1);
+        const auto local = key_arg.substr(close + 1);
+        return find_custom_attrs(entries, alias_to_uri, uri, local);
+      }
+    }
+    const auto at_pos = key_arg.find('@');
+    const auto colon_pos = key_arg.find(':');
+    if (colon_pos != std::string_view::npos &&
+        (at_pos == std::string_view::npos || colon_pos < at_pos)) {
+      const auto pfx = key_arg.substr(0, colon_pos);
+      const auto rest = key_arg.substr(colon_pos + 1);
+      return find_custom_attrs(entries, alias_to_uri, pfx, rest);
+    }
+  }
+
+  const auto at_pos = key_arg.find('@');
+  if (at_pos != std::string_view::npos) {
+    const auto elem_local = key_arg.substr(0, at_pos);
+    const auto attr_local = key_arg.substr(at_pos + 1);
+    std::vector<const CustomAttrEntry*> cands;
+    for (const auto& e : entries) {
+      if (!e.parent_element.empty() && e.parent_element == elem_local &&
+          e.local_name == attr_local) {
+        cands.push_back(&e);
+      }
+    }
+    if (!ns_arg.has_value()) return cands;
+    auto by_parent = filter_by_ns(cands, alias_to_uri, *ns_arg, true);
+    if (!by_parent.empty()) return by_parent;
+    return filter_by_ns(cands, alias_to_uri, *ns_arg, false);
+  }
+
+  if (ns_arg.has_value()) {
+    std::vector<const CustomAttrEntry*> top_cands;
+    std::vector<const CustomAttrEntry*> nested_cands;
+    for (const auto& e : entries) {
+      if (e.local_name != key_arg) continue;
+      if (e.parent_element.empty()) top_cands.push_back(&e);
+      else nested_cands.push_back(&e);
+    }
+    auto top_matched = filter_by_ns(top_cands, alias_to_uri, *ns_arg, false);
+    if (!top_matched.empty()) return top_matched;
+    return filter_by_ns(nested_cands, alias_to_uri, *ns_arg, false);
+  }
+
+  // Case 3c: zero-config local_name lookup with deterministic priority
+  for (const auto& e : entries) {
+    if (e.parent_element.empty() && e.namespace_uri.empty() && e.local_name == key_arg) {
+      out.push_back(&e);
+    }
+  }
+  if (!out.empty()) return out;
+  for (const auto& e : entries) {
+    if (e.parent_element.empty() && e.local_name == key_arg) {
+      out.push_back(&e);
+    }
+  }
+  if (!out.empty()) return out;
+  for (const auto& e : entries) {
+    if (!e.parent_element.empty() && e.local_name == key_arg) {
+      out.push_back(&e);
+    }
+  }
+  return out;
+}
+
+Map build_attrs_value_map(const std::vector<CustomAttrEntry>& entries,
+                          const std::map<std::string, std::string>& alias_to_uri) {
+  Map m;
+  // Pass 1: top-level unnamespaced local keys win priority for plain names
+  for (const auto& e : entries) {
+    const std::string val = entry_display_value(e);
+    const std::string canon = canonical_attr_key(e, alias_to_uri);
+    m.try_emplace(canon, Value(val));
+    if (!e.parent_element.empty()) {
+      const std::string raw_key =
+          e.parent_prefix.empty() ? (e.parent_element + "@" + e.local_name)
+                                  : (e.parent_prefix + ":" + e.parent_element + "@" + e.local_name);
+      m.try_emplace(raw_key, Value(val));
+      m.try_emplace(e.parent_element + "@" + e.local_name, Value(val));
+    } else if (!e.prefix.empty()) {
+      m.try_emplace(e.prefix + ":" + e.local_name, Value(val));
+    }
+    if (e.parent_element.empty() && e.namespace_uri.empty()) {
+      m.try_emplace(e.local_name, Value(val));
+    }
+  }
+  // Pass 2: fallback local keys for top-level namespaced entries
+  for (const auto& e : entries) {
+    if (e.parent_element.empty()) {
+      m.try_emplace(e.local_name, Value(entry_display_value(e)));
+    }
+  }
+  // Pass 3: fallback local keys for nested entries
+  for (const auto& e : entries) {
+    if (!e.parent_element.empty()) {
+      m.try_emplace(e.local_name, Value(entry_display_value(e)));
+    }
+  }
+  return m;
+}
+
 std::int64_t count_words(std::string_view text) noexcept {
   std::int64_t count = 0;
   bool in_word = false;
@@ -125,8 +438,8 @@ constexpr std::size_t kVariadic = static_cast<std::size_t>(-1);
 
 const std::vector<FunctionSpec>& builtin_specs() {
   static const std::vector<FunctionSpec> specs = {
-      {"contains", 2, 2, "contains(text_or_list, sub)",
-       "Returns true if string contains substring or list contains element.",
+      {"contains", 2, 2, "contains(text_or_list_or_map, sub)",
+       "Returns true if string contains substring, list contains element, or map contains key.",
        "contains(title, \"C++26\")"},
       {"icontains", 2, 2, "icontains(text, sub)",
        "Case-insensitive substring check.",
@@ -143,6 +456,24 @@ const std::vector<FunctionSpec>& builtin_specs() {
       {"has_tag", 1, 1, "has_tag(tag)",
        "Case-insensitive check if article has the given category/tag.",
        "has_tag(\"security\")"},
+      {"attr", 1, 2, "attr(name) or attr(ns, name)",
+       "Returns article custom XML attribute or extension element text, or null if absent.",
+       "attr(\"rsscat:topic\") ?? \"未分类\""},
+      {"has_attr", 1, 2, "has_attr(name) or has_attr(ns, name)",
+       "Returns true if article has the given custom XML attribute or extension element.",
+       "has_attr(\"rsscat\", \"draft\")"},
+      {"attr_bool", 1, 2, "attr_bool(name) or attr_bool(ns, name)",
+       "Reads custom XML attribute/element as boolean (empty flag/true/1/yes -> true, missing/false/0/no -> false).",
+       "not attr_bool(\"skip-push\")"},
+      {"attr_list", 1, 2, "attr_list(name) or attr_list(ns, name)",
+       "Returns all values for matching custom XML attributes or repeated extension elements.",
+       "contains(attr_list(\"rsscat:audience\"), \"public\")"},
+      {"feed_attr", 1, 2, "feed_attr(name) or feed_attr(ns, name)",
+       "Returns feed-level (<channel>/<feed>) custom XML attribute or extension element text, or null.",
+       "feed_attr(\"rsscat:tier\")"},
+      {"has_feed_attr", 1, 2, "has_feed_attr(name) or has_feed_attr(ns, name)",
+       "Returns true if feed has the given custom XML attribute or extension element.",
+       "has_feed_attr(\"rsscat:verified\")"},
       {"strip_html", 1, 1, "strip_html(html)",
        "Removes HTML tags and decodes entities into plain text.",
        "strip_html(summary)"},
@@ -161,8 +492,8 @@ const std::vector<FunctionSpec>& builtin_specs() {
       {"truncate", 2, 2, "truncate(text, max_chars)",
        "UTF-8 character-safe truncation with '...' suffix if text exceeds max_chars.",
        "truncate(plain_content, 500)"},
-      {"len", 1, 1, "len(text_or_list)",
-       "Returns length of a string or list.",
+      {"len", 1, 1, "len(text_or_list_or_map)",
+       "Returns length of a string, list, or map.",
        "len(plain_content) > 200"},
       {"join", 2, 2, "join(list, separator)",
        "Joins list items into a string.",
@@ -202,7 +533,7 @@ const FunctionSpec* find_function_spec(std::string_view name) {
 const std::set<std::string_view>& known_root_idents() {
   static const std::set<std::string_view> s = {
       "article", "feed", "title", "link", "summary", "content", "plain_content",
-      "author",  "authors", "tags",
+      "author",  "authors", "tags", "attrs",
   };
   return s;
 }
@@ -211,12 +542,15 @@ const std::set<std::string_view>& known_article_fields() {
   static const std::set<std::string_view> s = {
       "id",     "title",   "link",         "summary",      "content",    "plain_content",
       "author", "authors", "tags",         "published_at", "updated_at", "word_count",
+      "attrs",  "namespaces",
   };
   return s;
 }
 
 const std::set<std::string_view>& known_feed_fields() {
-  static const std::set<std::string_view> s = {"title", "url", "link", "language"};
+  static const std::set<std::string_view> s = {
+      "title", "url", "link", "language", "attrs", "namespaces",
+  };
   return s;
 }
 
@@ -399,6 +733,9 @@ struct EvalState {
       for (const auto& t : input.tags) l.emplace_back(t);
       return Value(std::move(l));
     }
+    if (name == "attrs") {
+      return Value(build_attrs_value_map(input.custom_attrs, input.custom_namespaces));
+    }
     return Value(nullptr);
   }
 
@@ -416,6 +753,16 @@ struct EvalState {
       if (field == "published_at") return Value(input.published_at);
       if (field == "updated_at") return Value(input.updated_at);
       if (field == "word_count") return Value(input.word_count);
+      if (field == "attrs") {
+        return Value(build_attrs_value_map(input.custom_attrs, input.custom_namespaces));
+      }
+      if (field == "namespaces") {
+        Map ns_map;
+        for (const auto& [k, v] : input.feed_namespaces) ns_map.insert_or_assign(k, Value(v));
+        for (const auto& [k, v] : input.article_namespaces) ns_map.insert_or_assign(k, Value(v));
+        for (const auto& [k, v] : input.custom_namespaces) ns_map.insert_or_assign(k, Value(v));
+        return Value(std::move(ns_map));
+      }
       return make_error(ErrorCode::DslRuntimeError, "unknown article field: " + std::string(field));
     }
     if (root == "feed") {
@@ -423,6 +770,15 @@ struct EvalState {
       if (field == "url") return Value(input.feed_url);
       if (field == "link") return Value(input.feed_link);
       if (field == "language") return Value(input.feed_language);
+      if (field == "attrs") {
+        return Value(build_attrs_value_map(input.feed_custom_attrs, input.custom_namespaces));
+      }
+      if (field == "namespaces") {
+        Map ns_map;
+        for (const auto& [k, v] : input.feed_namespaces) ns_map.insert_or_assign(k, Value(v));
+        for (const auto& [k, v] : input.custom_namespaces) ns_map.insert_or_assign(k, Value(v));
+        return Value(std::move(ns_map));
+      }
       return make_error(ErrorCode::DslRuntimeError, "unknown feed field: " + std::string(field));
     }
     return make_error(ErrorCode::DslRuntimeError,
@@ -437,6 +793,9 @@ struct EvalState {
           if (elem.equals(args[1])) co_return Value(true);
         }
         co_return Value(false);
+      }
+      if (args[0].is_map()) {
+        co_return Value(std::get<Map>(args[0].data).contains(args[1].to_string()));
       }
       co_return Value(args[0].to_string().find(args[1].to_string()) != std::string::npos);
     }
@@ -467,6 +826,38 @@ struct EvalState {
         if (to_lower_ascii(t) == needle) co_return Value(true);
       }
       co_return Value(false);
+    }
+    if (name == "attr" || name == "has_attr" || name == "attr_bool" || name == "attr_list" ||
+        name == "feed_attr" || name == "has_feed_attr") {
+      if (args.empty() || args.size() > 2) {
+        co_return make_error(ErrorCode::DslRuntimeError, name + " expects 1 or 2 args");
+      }
+      const bool is_feed = (name == "feed_attr" || name == "has_feed_attr");
+      const auto& source = is_feed ? input.feed_custom_attrs : input.custom_attrs;
+      const std::optional<std::string> ns_str =
+          (args.size() == 2) ? std::optional<std::string>(args[0].to_string()) : std::nullopt;
+      const std::string key_str = (args.size() == 2) ? args[1].to_string() : args[0].to_string();
+      const auto matches = find_custom_attrs(
+          source,
+          input.custom_namespaces,
+          ns_str ? std::optional<std::string_view>(*ns_str) : std::nullopt,
+          key_str);
+      if (name == "has_attr" || name == "has_feed_attr") {
+        co_return Value(!matches.empty());
+      }
+      if (name == "attr_bool") {
+        co_return Value(eval_attr_bool(matches.empty() ? nullptr : matches.front()));
+      }
+      if (name == "attr_list") {
+        List out;
+        out.reserve(matches.size());
+        for (const auto* entry : matches) {
+          out.emplace_back(entry->value);
+        }
+        co_return Value(std::move(out));
+      }
+      if (matches.empty()) co_return Value(nullptr);
+      co_return Value(matches.front()->value);
     }
     if (name == "strip_html") {
       if (args.size() != 1) co_return make_error(ErrorCode::DslRuntimeError, "strip_html expects 1 arg");
@@ -510,6 +901,7 @@ struct EvalState {
     if (name == "len") {
       if (args.size() != 1) co_return make_error(ErrorCode::DslRuntimeError, "len expects 1 arg");
       if (args[0].is_list()) co_return Value(static_cast<std::int64_t>(std::get<List>(args[0].data).size()));
+      if (args[0].is_map()) co_return Value(static_cast<std::int64_t>(std::get<Map>(args[0].data).size()));
       co_return Value(static_cast<std::int64_t>(args[0].to_string().size()));
     }
     if (name == "join") {
@@ -649,8 +1041,16 @@ struct EvalState {
       if (!obj) co_return std::unexpected(obj.error());
       auto iv = co_await eval(*idx->index);
       if (!iv) co_return std::unexpected(iv.error());
+      if (obj->is_map()) {
+        const auto& m = std::get<Map>(obj->data);
+        const std::string key = iv->to_string();
+        if (const auto it = m.find(key); it != m.end()) {
+          co_return it->second;
+        }
+        co_return Value(nullptr);
+      }
       if (!obj->is_list() || !iv->is_number()) {
-        co_return make_error(ErrorCode::DslRuntimeError, "indexing requires list[int]");
+        co_return make_error(ErrorCode::DslRuntimeError, "indexing requires list[int] or map[string]");
       }
       const auto& l = std::get<List>(obj->data);
       std::int64_t pos = static_cast<std::int64_t>(iv->as_number());
@@ -715,6 +1115,8 @@ struct EvalState {
                 break;
               }
             }
+          } else if (rv->is_map()) {
+            found = std::get<Map>(rv->data).contains(lv->to_string());
           } else {
             found = rv->to_string().find(lv->to_string()) != std::string::npos;
           }
@@ -817,8 +1219,57 @@ struct EvalState {
 
 }  // namespace
 
+std::map<std::string, std::string> parse_namespaces_map(std::string_view json_str) {
+  std::map<std::string, std::string> out;
+  if (json_str.empty()) return out;
+  auto parsed = nlohmann::json::parse(json_str, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object()) return out;
+  for (const auto& [k, v] : parsed.items()) {
+    if (v.is_string()) {
+      const std::string key = trim_str(k);
+      const std::string val = trim_str(v.get<std::string>());
+      if (!key.empty() && !val.empty()) {
+        out.insert_or_assign(key, val);
+      }
+    }
+  }
+  return out;
+}
+
+std::map<std::string, std::string> ArticleInput::custom_attrs_flat_map() const {
+  std::map<std::string, std::string> out;
+  for (const auto& entry : custom_attrs) {
+    const std::string key = canonical_attr_key(entry, custom_namespaces);
+    const std::string val = entry_display_value(entry);
+    if (auto it = out.find(key); it != out.end()) {
+      if (!val.empty()) {
+        if (!it->second.empty()) it->second += ", ";
+        it->second += val;
+      }
+    } else {
+      out.emplace(key, val);
+    }
+  }
+  return out;
+}
+
+nlohmann::json ArticleInput::custom_attrs_to_json() const {
+  constexpr std::size_t kMaxSerializedBytes = 8192;
+  nlohmann::json obj = nlohmann::json::object();
+  std::size_t approx_bytes = 2;  // "{}"
+  for (const auto& [k, v] : custom_attrs_flat_map()) {
+    const std::size_t delta =
+        nlohmann::json(k).dump().size() + 1 + nlohmann::json(v).dump().size() + (obj.empty() ? 0 : 1);
+    if (approx_bytes + delta > kMaxSerializedBytes) break;
+    obj[k] = v;
+    approx_bytes += delta;
+  }
+  return obj;
+}
+
 ArticleInput ArticleInput::from_librss(const librss::Item& item, const librss::FeedMetadata& meta,
-                                       std::string_view feed_url) {
+                                       std::string_view feed_url,
+                                       std::map<std::string, std::string> configured_namespaces) {
   ArticleInput out;
   out.id = item.id.value_or("");
   out.title = item.title ? trim_str(article::strip_html_to_text(item.title->value)) : "";
@@ -861,6 +1312,13 @@ ArticleInput ArticleInput::from_librss(const librss::Item& item, const librss::F
   out.feed_url = std::string(feed_url);
   if (auto fl = meta.primary_link()) out.feed_link = std::string(*fl);
   out.feed_language = meta.language.value_or("");
+
+  out.custom_namespaces = std::move(configured_namespaces);
+  for (const auto& [pfx, uri] : meta.namespaces) {
+    record_nonstandard_ns(pfx, uri, out.feed_namespaces);
+  }
+  extract_custom_attrs(item.attributes, item.extensions, out.custom_attrs, out.article_namespaces);
+  extract_custom_attrs(meta.attributes, meta.extensions, out.feed_custom_attrs, out.feed_namespaces);
   return out;
 }
 
@@ -993,12 +1451,18 @@ nlohmann::json DslEngine::reference_json() const {
           {"short_circuit", "title_expr and description_expr only run when filter_expr returns true; fetch_article() and llm_*() are memoized per article"},
       }},
       {"variables", {
-          {"shortcuts", nlohmann::json::array({"title", "link", "summary", "content", "plain_content", "author", "authors", "tags"})},
-          {"article", nlohmann::json::array({"article.id", "article.title", "article.link", "article.summary", "article.content", "article.plain_content", "article.author", "article.authors", "article.tags", "article.published_at", "article.updated_at", "article.word_count"})},
-          {"feed", nlohmann::json::array({"feed.title", "feed.url", "feed.link", "feed.language"})},
+          {"shortcuts", nlohmann::json::array({"title", "link", "summary", "content", "plain_content", "author", "authors", "tags", "attrs"})},
+          {"article", nlohmann::json::array({"article.id", "article.title", "article.link", "article.summary", "article.content", "article.plain_content", "article.author", "article.authors", "article.tags", "article.published_at", "article.updated_at", "article.word_count", "article.attrs", "article.namespaces"})},
+          {"feed", nlohmann::json::array({"feed.title", "feed.url", "feed.link", "feed.language", "feed.attrs", "feed.namespaces"})},
       }},
       {"functions", std::move(funcs)},
       {"examples", nlohmann::json::array({
+          {
+              {"name", "Skip articles marked with custom skip-push attribute or element"},
+              {"filter_expr", "not attr_bool(\"skip-push\")"},
+              {"title_expr", ""},
+              {"description_expr", ""},
+          },
           {
               {"name", "Summarize everything with default LLM"},
               {"filter_expr", ""},

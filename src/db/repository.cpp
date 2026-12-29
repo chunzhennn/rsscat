@@ -65,6 +65,8 @@ Feed read_feed(const Statement& st) {
   f.consecutive_failures = st.col_int64(20);
   f.created_at = st.col_int64(21);
   f.updated_at = st.col_int64(22);
+  f.custom_namespaces_json = st.col_text(23);
+  if (f.custom_namespaces_json.empty()) f.custom_namespaces_json = "{}";
   return f;
 }
 
@@ -84,6 +86,8 @@ SeenArticle read_seen_article(const Statement& st) {
   a.eval_error = st.col_text(11);
   a.first_seen_at = st.col_int64(12);
   a.last_seen_at = st.col_int64(13);
+  a.custom_attributes_json = st.col_text(14);
+  if (a.custom_attributes_json.empty()) a.custom_attributes_json = "{}";
   return a;
 }
 
@@ -125,14 +129,14 @@ Delivery read_delivery_joined(const Statement& st) {
 AdminFeedSummary read_admin_feed(const Statement& st) {
   AdminFeedSummary s;
   s.feed = read_feed(st);
-  s.owner_display_name = st.col_text(23);
-  s.owner_email = st.col_text(24);
-  s.owner_subject = st.col_text(25);
-  s.owner_avatar_url = st.col_text(26);
-  s.owner_role = user_role_from_string(st.col_text(27));
-  s.owner_is_active = st.col_bool(28);
-  s.channel_name = st.col_text(29);
-  s.webhook_is_shared = st.col_bool(30);
+  s.owner_display_name = st.col_text(24);
+  s.owner_email = st.col_text(25);
+  s.owner_subject = st.col_text(26);
+  s.owner_avatar_url = st.col_text(27);
+  s.owner_role = user_role_from_string(st.col_text(28));
+  s.owner_is_active = st.col_bool(29);
+  s.channel_name = st.col_text(30);
+  s.webhook_is_shared = st.col_bool(31);
   return s;
 }
 
@@ -140,16 +144,28 @@ constexpr std::string_view kFeedCols =
     "id, user_id, webhook_id, name, feed_url, site_url, interval_seconds, is_enabled, "
     "skip_initial_items, notify_on_update, filter_expr, title_expr, description_expr, "
     "etag, last_modified, is_seeded, next_fetch_at, last_fetch_at, last_success_at, "
-    "last_error, consecutive_failures, created_at, updated_at";
+    "last_error, consecutive_failures, created_at, updated_at, custom_namespaces_json";
+
+constexpr std::string_view kPrefixedFeedCols =
+    "f.id, f.user_id, f.webhook_id, f.name, f.feed_url, f.site_url, f.interval_seconds, "
+    "f.is_enabled, f.skip_initial_items, f.notify_on_update, f.filter_expr, f.title_expr, "
+    "f.description_expr, f.etag, f.last_modified, f.is_seeded, f.next_fetch_at, "
+    "f.last_fetch_at, f.last_success_at, f.last_error, f.consecutive_failures, "
+    "f.created_at, f.updated_at, f.custom_namespaces_json";
 
 constexpr std::string_view kAdminFeedJoinedCols =
     "f.id, f.user_id, f.webhook_id, f.name, f.feed_url, f.site_url, f.interval_seconds, "
     "f.is_enabled, f.skip_initial_items, f.notify_on_update, f.filter_expr, f.title_expr, "
     "f.description_expr, f.etag, f.last_modified, f.is_seeded, f.next_fetch_at, "
     "f.last_fetch_at, f.last_success_at, f.last_error, f.consecutive_failures, "
-    "f.created_at, f.updated_at, "
+    "f.created_at, f.updated_at, f.custom_namespaces_json, "
     "u.display_name, u.email, u.subject, u.avatar_url, u.role, u.is_active, "
     "COALESCE(w.name, ''), COALESCE(w.is_shared, 0)";
+
+constexpr std::string_view kSeenArticleCols =
+    "id, feed_id, user_id, identity_key, content_hash, article_url, raw_title, "
+    "published_at, matched, rendered_title, rendered_description, eval_error, "
+    "first_seen_at, last_seen_at, custom_attributes_json";
 
 constexpr std::string_view kWebhookCols =
     "id, user_id, name, url, http_method, headers_json, body_template, signing_secret, "
@@ -618,11 +634,15 @@ Result<Feed> Repository::create_feed(Feed f) {
   if (f.next_fetch_at == 0) {
     f.next_fetch_at = now;
   }
+  if (f.custom_namespaces_json.empty()) {
+    f.custom_namespaces_json = "{}";
+  }
   auto st = conn_.prepare(
       "INSERT INTO feeds(user_id, webhook_id, name, feed_url, site_url, interval_seconds, "
       "is_enabled, skip_initial_items, notify_on_update, filter_expr, title_expr, "
-      "description_expr, etag, last_modified, is_seeded, next_fetch_at, created_at, updated_at) "
-      "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, ?, ?, ?);");
+      "description_expr, custom_namespaces_json, etag, last_modified, is_seeded, next_fetch_at, "
+      "created_at, updated_at) "
+      "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, ?, ?, ?);");
   if (!st) return std::unexpected(st.error());
   if (auto r = st->bind_int64(1, f.user_id); !r) return std::unexpected(r.error());
   if (auto r = st->bind_opt_int64(2, f.webhook_id); !r) return std::unexpected(r.error());
@@ -636,9 +656,10 @@ Result<Feed> Repository::create_feed(Feed f) {
   if (auto r = st->bind_text(10, f.filter_expr); !r) return std::unexpected(r.error());
   if (auto r = st->bind_text(11, f.title_expr); !r) return std::unexpected(r.error());
   if (auto r = st->bind_text(12, f.description_expr); !r) return std::unexpected(r.error());
-  if (auto r = st->bind_int64(13, f.next_fetch_at); !r) return std::unexpected(r.error());
-  if (auto r = st->bind_int64(14, f.created_at); !r) return std::unexpected(r.error());
-  if (auto r = st->bind_int64(15, f.updated_at); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_text(13, f.custom_namespaces_json); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_int64(14, f.next_fetch_at); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_int64(15, f.created_at); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_int64(16, f.updated_at); !r) return std::unexpected(r.error());
   if (auto r = st->step_done(); !r) return std::unexpected(r.error());
   f.id = conn_.last_insert_rowid();
   return f;
@@ -646,11 +667,13 @@ Result<Feed> Repository::create_feed(Feed f) {
 
 Result<std::optional<Feed>> Repository::update_feed(std::int64_t user_id, const Feed& f) {
   const auto now = time_util::now_epoch_sec();
+  const std::string_view ns_json =
+      f.custom_namespaces_json.empty() ? std::string_view("{}") : std::string_view(f.custom_namespaces_json);
   auto st = conn_.prepare(
       "UPDATE feeds SET webhook_id = ?, name = ?, feed_url = ?, site_url = ?, "
       "interval_seconds = ?, is_enabled = ?, skip_initial_items = ?, notify_on_update = ?, "
-      "filter_expr = ?, title_expr = ?, description_expr = ?, updated_at = ? "
-      "WHERE id = ? AND user_id = ?;");
+      "filter_expr = ?, title_expr = ?, description_expr = ?, custom_namespaces_json = ?, "
+      "updated_at = ? WHERE id = ? AND user_id = ?;");
   if (!st) return std::unexpected(st.error());
   if (auto r = st->bind_opt_int64(1, f.webhook_id); !r) return std::unexpected(r.error());
   if (auto r = st->bind_text(2, f.name); !r) return std::unexpected(r.error());
@@ -663,9 +686,10 @@ Result<std::optional<Feed>> Repository::update_feed(std::int64_t user_id, const 
   if (auto r = st->bind_text(9, f.filter_expr); !r) return std::unexpected(r.error());
   if (auto r = st->bind_text(10, f.title_expr); !r) return std::unexpected(r.error());
   if (auto r = st->bind_text(11, f.description_expr); !r) return std::unexpected(r.error());
-  if (auto r = st->bind_int64(12, now); !r) return std::unexpected(r.error());
-  if (auto r = st->bind_int64(13, f.id); !r) return std::unexpected(r.error());
-  if (auto r = st->bind_int64(14, user_id); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_text(12, ns_json); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_int64(13, now); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_int64(14, f.id); !r) return std::unexpected(r.error());
+  if (auto r = st->bind_int64(15, user_id); !r) return std::unexpected(r.error());
   if (auto r = st->step_done(); !r) return std::unexpected(r.error());
   if (conn_.changes() == 0) {
     return std::optional<Feed>{std::nullopt};
@@ -699,12 +723,8 @@ Result<bool> Repository::schedule_feed_now(std::int64_t user_id, std::int64_t fe
 
 Result<std::vector<Feed>> Repository::list_due_feeds(std::int64_t now, int limit) {
   auto st = conn_.prepare(
-      "SELECT f.id, f.user_id, f.webhook_id, f.name, f.feed_url, f.site_url, "
-      "f.interval_seconds, f.is_enabled, f.skip_initial_items, f.notify_on_update, "
-      "f.filter_expr, f.title_expr, f.description_expr, f.etag, f.last_modified, "
-      "f.is_seeded, f.next_fetch_at, f.last_fetch_at, f.last_success_at, "
-      "f.last_error, f.consecutive_failures, f.created_at, f.updated_at "
-      "FROM feeds f JOIN users u ON u.id = f.user_id "
+      "SELECT " + std::string(kPrefixedFeedCols) +
+      " FROM feeds f JOIN users u ON u.id = f.user_id "
       "WHERE f.is_enabled = 1 AND u.is_active = 1 AND f.next_fetch_at <= ? "
       "ORDER BY f.next_fetch_at ASC LIMIT ?;");
   if (!st) return std::unexpected(st.error());
@@ -791,11 +811,15 @@ Result<void> Repository::seed_articles_batch(std::int64_t feed_id, std::int64_t 
   auto st = conn_.prepare(
       "INSERT OR IGNORE INTO seen_articles(feed_id, user_id, identity_key, content_hash, "
       "article_url, raw_title, published_at, matched, rendered_title, rendered_description, "
-      "eval_error, first_seen_at, last_seen_at) VALUES(?, ?, ?, ?, ?, ?, ?, 0, '', '', '', ?, ?);");
+      "eval_error, first_seen_at, last_seen_at, custom_attributes_json) "
+      "VALUES(?, ?, ?, ?, ?, ?, ?, 0, '', '', '', ?, ?, ?);");
   if (!st) return std::unexpected(st.error());
 
   for (const auto& item : items) {
     st->reset();
+    const std::string_view attrs_json = item.custom_attributes_json.empty()
+                                            ? std::string_view("{}")
+                                            : std::string_view(item.custom_attributes_json);
     if (auto r = st->bind_int64(1, feed_id); !r) return std::unexpected(r.error());
     if (auto r = st->bind_int64(2, user_id); !r) return std::unexpected(r.error());
     if (auto r = st->bind_text(3, item.identity_key); !r) return std::unexpected(r.error());
@@ -805,6 +829,7 @@ Result<void> Repository::seed_articles_batch(std::int64_t feed_id, std::int64_t 
     if (auto r = st->bind_opt_int64(7, item.published_at); !r) return std::unexpected(r.error());
     if (auto r = st->bind_int64(8, now); !r) return std::unexpected(r.error());
     if (auto r = st->bind_int64(9, now); !r) return std::unexpected(r.error());
+    if (auto r = st->bind_text(10, attrs_json); !r) return std::unexpected(r.error());
     if (auto r = st->step_done(); !r) return std::unexpected(r.error());
   }
 
@@ -819,17 +844,21 @@ Repository::record_article_and_enqueue_delivery(const SeenArticle& a,
 
   std::int64_t article_id = 0;
   {
+    const std::string_view attrs_json = a.custom_attributes_json.empty()
+                                            ? std::string_view("{}")
+                                            : std::string_view(a.custom_attributes_json);
     auto st = conn_.prepare(
         "INSERT INTO seen_articles(feed_id, user_id, identity_key, content_hash, article_url, "
         "raw_title, published_at, matched, rendered_title, rendered_description, eval_error, "
-        "first_seen_at, last_seen_at) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "first_seen_at, last_seen_at, custom_attributes_json) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(feed_id, identity_key) DO UPDATE SET "
         "content_hash = excluded.content_hash, article_url = excluded.article_url, "
         "raw_title = excluded.raw_title, published_at = excluded.published_at, "
         "matched = excluded.matched, rendered_title = excluded.rendered_title, "
         "rendered_description = excluded.rendered_description, eval_error = excluded.eval_error, "
-        "last_seen_at = excluded.last_seen_at "
+        "last_seen_at = excluded.last_seen_at, "
+        "custom_attributes_json = excluded.custom_attributes_json "
         "RETURNING id;");
     if (!st) return std::unexpected(st.error());
     if (auto r = st->bind_int64(1, a.feed_id); !r) return std::unexpected(r.error());
@@ -845,6 +874,7 @@ Repository::record_article_and_enqueue_delivery(const SeenArticle& a,
     if (auto r = st->bind_text(11, a.eval_error); !r) return std::unexpected(r.error());
     if (auto r = st->bind_int64(12, a.first_seen_at); !r) return std::unexpected(r.error());
     if (auto r = st->bind_int64(13, a.last_seen_at); !r) return std::unexpected(r.error());
+    if (auto r = st->bind_text(14, attrs_json); !r) return std::unexpected(r.error());
     auto row = st->step();
     if (!row) return std::unexpected(row.error());
     article_id = *row ? st->col_int64(0) : conn_.last_insert_rowid();
@@ -884,10 +914,8 @@ Result<std::vector<SeenArticle>> Repository::list_feed_articles(std::int64_t use
                                                                 std::int64_t feed_id, int limit,
                                                                 int offset) {
   auto st = conn_.prepare(
-      "SELECT id, feed_id, user_id, identity_key, content_hash, article_url, raw_title, "
-      "published_at, matched, rendered_title, rendered_description, eval_error, "
-      "first_seen_at, last_seen_at "
-      "FROM seen_articles WHERE feed_id = ? AND user_id = ? "
+      "SELECT " + std::string(kSeenArticleCols) +
+      " FROM seen_articles WHERE feed_id = ? AND user_id = ? "
       "ORDER BY first_seen_at DESC, id DESC LIMIT ? OFFSET ?;");
   if (!st) return std::unexpected(st.error());
   if (auto r = st->bind_int64(1, feed_id); !r) return std::unexpected(r.error());
@@ -1238,10 +1266,8 @@ Result<std::optional<AdminFeedSummary>> Repository::admin_get_feed(std::int64_t 
 Result<std::vector<SeenArticle>> Repository::admin_list_feed_articles(std::int64_t feed_id,
                                                                       int limit, int offset) {
   auto st = conn_.prepare(
-      "SELECT id, feed_id, user_id, identity_key, content_hash, article_url, raw_title, "
-      "published_at, matched, rendered_title, rendered_description, eval_error, "
-      "first_seen_at, last_seen_at "
-      "FROM seen_articles WHERE feed_id = ? "
+      "SELECT " + std::string(kSeenArticleCols) +
+      " FROM seen_articles WHERE feed_id = ? "
       "ORDER BY first_seen_at DESC, id DESC LIMIT ? OFFSET ?;");
   if (!st) return std::unexpected(st.error());
   if (auto r = st->bind_int64(1, feed_id); !r) return std::unexpected(r.error());

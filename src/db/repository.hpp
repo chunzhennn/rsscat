@@ -21,6 +21,7 @@ struct SeedArticleInput {
   std::string article_url;
   std::string raw_title;
   std::optional<std::int64_t> published_at;
+  std::string custom_attributes_json = "{}";
 };
 
 class Repository {

@@ -2,6 +2,7 @@
 
 #include "diagnostic_sink.hpp"
 #include "format/atom1.hpp"
+#include "format/extensions.hpp"
 #include "format/rdf1.hpp"
 #include "format/rss2.hpp"
 #include "text_utils.hpp"
@@ -87,15 +88,17 @@ parse_stream_impl(std::span<const std::byte> bytes,
                                   root.namespace_uri),
                       {}});
         }
-        if (meta.format == FeedFormat::Atom1) {
-            for (const auto& a : root.attributes) {
-                if (a.namespace_uri == detail::xml::ns::kXml && a.local_name == "lang" &&
-                    !detail::trim_ascii(a.value).empty()) {
-                    meta.language = std::string{detail::trim_ascii(a.value)};
-                }
-            }
-        }
+        detail::format::append_declared_namespaces(root.declared_namespaces, meta, options);
+        detail::format::append_feed_custom_attributes(root.attributes, meta.format, meta, options);
         return true;
+    };
+
+    auto on_channel = [&](const detail::xml::StreamRootInfo& chan) {
+        if (meta.format == FeedFormat::Rss2) {
+            detail::format::append_declared_namespaces(chan.declared_namespaces, meta, options);
+            detail::format::append_feed_custom_attributes(
+                chan.attributes, FeedFormat::Rss2, meta, options);
+        }
     };
 
     auto on_child = [&](detail::xml::XmlElement&& child) -> std::expected<bool, Error> {
@@ -178,7 +181,8 @@ parse_stream_impl(std::span<const std::byte> bytes,
         return true;
     };
 
-    if (auto res = detail::xml::stream_feed_elements(*utf8, options, diag, on_root, on_child);
+    if (auto res =
+            detail::xml::stream_feed_elements(*utf8, options, diag, on_root, on_child, on_channel);
         !res) {
         return std::unexpected(res.error());
     }

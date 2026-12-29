@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -57,7 +58,8 @@ class FeedPoller : public std::enable_shared_from_this<FeedPoller> {
       std::string_view page_or_feed_url) const;
 
   [[nodiscard]] boost::asio::awaitable<Result<std::vector<dsl::ArticleInput>>>
-  fetch_sample_articles(std::string_view feed_url, int max_items = 3) const;
+  fetch_sample_articles(std::string_view feed_url, int max_items = 3,
+                        std::map<std::string, std::string> custom_namespaces = {}) const;
 
   [[nodiscard]] boost::asio::awaitable<Result<PollSummary>> poll_feed(db::Feed feed);
 

@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,6 +20,19 @@
 #include <vector>
 
 namespace rsscat::dsl {
+
+struct CustomAttrEntry {
+  std::string namespace_uri;
+  std::string prefix;
+  std::string local_name;
+  std::string value;
+  std::string parent_element;
+  std::string parent_prefix;
+  std::string parent_ns_uri;
+  bool is_flag = false;
+};
+
+[[nodiscard]] std::map<std::string, std::string> parse_namespaces_map(std::string_view json_str);
 
 struct ArticleInput {
   // Article fields
@@ -41,9 +55,21 @@ struct ArticleInput {
   std::string feed_link;
   std::string feed_language;
 
-  [[nodiscard]] static ArticleInput from_librss(const librss::Item& item,
-                                                const librss::FeedMetadata& meta,
-                                                std::string_view feed_url);
+  // Custom XML namespaces & attributes/extensions
+  std::vector<CustomAttrEntry> custom_attrs;
+  std::vector<CustomAttrEntry> feed_custom_attrs;
+  std::map<std::string, std::string> article_namespaces;
+  std::map<std::string, std::string> feed_namespaces;
+  std::map<std::string, std::string> custom_namespaces;
+
+  [[nodiscard]] std::map<std::string, std::string> custom_attrs_flat_map() const;
+  [[nodiscard]] nlohmann::json custom_attrs_to_json() const;
+
+  [[nodiscard]] static ArticleInput from_librss(
+      const librss::Item& item,
+      const librss::FeedMetadata& meta,
+      std::string_view feed_url,
+      std::map<std::string, std::string> configured_namespaces = {});
 };
 
 struct RuleSet {

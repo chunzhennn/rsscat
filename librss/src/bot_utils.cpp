@@ -132,6 +132,41 @@ std::string item_content_hash(const Item& item) {
                                                   : std::string_view{});
     }
 
+    hasher.update_length_prefixed(std::to_string(item.attributes.size()));
+    for (const auto& attr_item : item.attributes) {
+        hasher.update_length_prefixed(attr_item.namespace_uri);
+        hasher.update_length_prefixed(attr_item.prefix);
+        hasher.update_length_prefixed(attr_item.name);
+        hasher.update_length_prefixed(detail::trim_ascii(attr_item.value));
+    }
+
+    auto hash_ext_node = [&](this auto&& self, const ExtensionNode& ext) -> void {
+        hasher.update_length_prefixed(ext.namespace_uri);
+        hasher.update_length_prefixed(ext.prefix);
+        hasher.update_length_prefixed(ext.name);
+        hasher.update_length_prefixed(detail::trim_ascii(ext.text));
+        hasher.update_length_prefixed(std::to_string(ext.attributes.size()));
+        for (const auto& [k, v] : ext.attributes) {
+            hasher.update_length_prefixed(k);
+            hasher.update_length_prefixed(detail::trim_ascii(v));
+        }
+        hasher.update_length_prefixed(std::to_string(ext.ns_attributes.size()));
+        for (const auto& attr_item : ext.ns_attributes) {
+            hasher.update_length_prefixed(attr_item.namespace_uri);
+            hasher.update_length_prefixed(attr_item.prefix);
+            hasher.update_length_prefixed(attr_item.name);
+            hasher.update_length_prefixed(detail::trim_ascii(attr_item.value));
+        }
+        hasher.update_length_prefixed(std::to_string(ext.children.size()));
+        for (const auto& ch : ext.children) {
+            self(ch);
+        }
+    };
+    hasher.update_length_prefixed(std::to_string(item.extensions.size()));
+    for (const auto& ext : item.extensions) {
+        hash_ext_node(ext);
+    }
+
     return hasher.finalize_hex();
 }
 

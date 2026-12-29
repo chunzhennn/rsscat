@@ -118,7 +118,8 @@ asio::awaitable<Result<std::vector<DiscoveredFeedInfo>>> FeedPoller::discover(
 }
 
 asio::awaitable<Result<std::vector<dsl::ArticleInput>>> FeedPoller::fetch_sample_articles(
-    std::string_view feed_url, int max_items) const {
+    std::string_view feed_url, int max_items,
+    std::map<std::string, std::string> custom_namespaces) const {
   auto parsed_url = net::parse_http_url(feed_url);
   if (!parsed_url) co_return std::unexpected(parsed_url.error());
 
@@ -153,7 +154,8 @@ asio::awaitable<Result<std::vector<dsl::ArticleInput>>> FeedPoller::fetch_sample
   const int cap = std::clamp(max_items, 1, 10);
   std::vector<dsl::ArticleInput> out;
   for (std::size_t i = 0; i < parsed->feed.items.size() && static_cast<int>(out.size()) < cap; ++i) {
-    out.push_back(dsl::ArticleInput::from_librss(parsed->feed.items[i], parsed->feed, feed_url));
+    out.push_back(dsl::ArticleInput::from_librss(parsed->feed.items[i], parsed->feed, feed_url,
+                                                 custom_namespaces));
   }
   co_return out;
 }
@@ -247,6 +249,7 @@ asio::awaitable<Result<PollSummary>> FeedPoller::poll_feed_impl(const db::Feed& 
 
   PollSummary summary;
   summary.items_parsed = static_cast<int>(parsed->feed.items.size());
+  const auto custom_ns = dsl::parse_namespaces_map(feed.custom_namespaces_json);
 
   // Initial seed mode: record all currently present items without notifying webhooks
   if (!feed.is_seeded && feed.skip_initial_items) {
@@ -259,6 +262,9 @@ asio::awaitable<Result<PollSummary>> FeedPoller::poll_feed_impl(const db::Feed& 
       if (auto pl = item.primary_link()) s.article_url = std::string(*pl);
       if (item.title) s.raw_title = article::strip_html_to_text(item.title->value);
       if (item.published) s.published_at = item.published->time_since_epoch().count();
+      const auto input =
+          dsl::ArticleInput::from_librss(item, parsed->feed, feed.feed_url, custom_ns);
+      s.custom_attributes_json = input.custom_attrs_to_json().dump();
       seeds.push_back(std::move(s));
     }
     auto seed_res = co_await db_->exec([&](db::Repository& repo) {
@@ -321,7 +327,8 @@ asio::awaitable<Result<PollSummary>> FeedPoller::poll_feed_impl(const db::Feed& 
     if (stopping_.load()) break;
     ++summary.items_new;
 
-    const auto input = dsl::ArticleInput::from_librss(*cand.item, parsed->feed, feed.feed_url);
+    const auto input =
+        dsl::ArticleInput::from_librss(*cand.item, parsed->feed, feed.feed_url, custom_ns);
     dsl::EvalOptions eval_opts;
     eval_opts.user_id = feed.user_id;
     eval_opts.feed_id = feed.id;
@@ -339,6 +346,7 @@ asio::awaitable<Result<PollSummary>> FeedPoller::poll_feed_impl(const db::Feed& 
     if (input.published_at > 0) seen.published_at = input.published_at;
     seen.first_seen_at = now;
     seen.last_seen_at = now;
+    seen.custom_attributes_json = input.custom_attrs_to_json().dump();
 
     std::optional<db::Delivery> opt_delivery;
 
@@ -370,6 +378,7 @@ asio::awaitable<Result<PollSummary>> FeedPoller::poll_feed_impl(const db::Feed& 
         wp.tags = input.tags;
         wp.published_at = input.published_at;
         wp.delivered_at = now;
+        wp.custom_attributes = input.custom_attrs_flat_map();
 
         auto built = webhook::build_delivery_record(*target_webhook, feed.id, wp, now);
         if (built) {

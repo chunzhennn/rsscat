@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -95,6 +96,8 @@ nlohmann::json channel_to_json(const db::Webhook& w) {
 }
 
 nlohmann::json feed_to_json(const db::Feed& f) {
+  nlohmann::json custom_ns = nlohmann::json::parse(f.custom_namespaces_json, nullptr, false);
+  if (custom_ns.is_discarded() || !custom_ns.is_object()) custom_ns = nlohmann::json::object();
   nlohmann::json j = {
       {"id", f.id},
       {"webhook_id", f.webhook_id ? nlohmann::json(*f.webhook_id) : nlohmann::json(nullptr)},
@@ -108,6 +111,7 @@ nlohmann::json feed_to_json(const db::Feed& f) {
       {"filter_expr", f.filter_expr},
       {"title_expr", f.title_expr},
       {"description_expr", f.description_expr},
+      {"custom_namespaces", std::move(custom_ns)},
       {"is_seeded", f.is_seeded},
       {"next_fetch_at", f.next_fetch_at},
       {"last_fetch_at", f.last_fetch_at ? nlohmann::json(*f.last_fetch_at) : nlohmann::json(nullptr)},
@@ -139,6 +143,10 @@ nlohmann::json admin_feed_to_json(const db::AdminFeedSummary& s) {
 }
 
 nlohmann::json seen_article_to_json(const db::SeenArticle& a) {
+  nlohmann::json custom_attrs = nlohmann::json::parse(a.custom_attributes_json, nullptr, false);
+  if (custom_attrs.is_discarded() || !custom_attrs.is_object()) {
+    custom_attrs = nlohmann::json::object();
+  }
   return {
       {"id", a.id},
       {"feed_id", a.feed_id},
@@ -150,6 +158,7 @@ nlohmann::json seen_article_to_json(const db::SeenArticle& a) {
       {"rendered_title", a.rendered_title},
       {"rendered_description", a.rendered_description},
       {"eval_error", a.eval_error},
+      {"custom_attributes", std::move(custom_attrs)},
       {"first_seen_at", a.first_seen_at},
       {"last_seen_at", a.last_seen_at},
   };
@@ -234,6 +243,64 @@ asio::awaitable<Result<http::AuthContext>> require_admin(const AppContext& ctx,
   co_return *auth;
 }
 
+bool is_valid_ns_prefix(std::string_view pfx) noexcept {
+  if (pfx.empty() || pfx.size() > 32) return false;
+  const auto is_start = [](unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+  };
+  const auto is_rest = [](unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '.' || c == '-';
+  };
+  if (!is_start(static_cast<unsigned char>(pfx.front()))) return false;
+  for (std::size_t i = 1; i < pfx.size(); ++i) {
+    if (!is_rest(static_cast<unsigned char>(pfx[i]))) return false;
+  }
+  std::string lower(pfx);
+  std::ranges::transform(lower, lower.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return lower != "xml" && lower != "xmlns";
+}
+
+Result<void> parse_custom_namespaces_field(const nlohmann::json& body, std::string& out_json) {
+  if (!body.contains("custom_namespaces")) {
+    return {};
+  }
+  const auto& field = body["custom_namespaces"];
+  if (field.is_null()) {
+    out_json = "{}";
+    return {};
+  }
+  if (!field.is_object()) {
+    return make_error(ErrorCode::ValidationFailed, "'custom_namespaces' must be a JSON object");
+  }
+  if (field.size() > 32) {
+    return make_error(ErrorCode::ValidationFailed,
+                      "'custom_namespaces' supports at most 32 entries");
+  }
+  nlohmann::json normalized = nlohmann::json::object();
+  for (auto it = field.begin(); it != field.end(); ++it) {
+    const std::string pfx = trim_ws(it.key());
+    if (!is_valid_ns_prefix(pfx)) {
+      return make_error(ErrorCode::ValidationFailed,
+                        "invalid namespace prefix '" + it.key() +
+                            "': must match ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ and not be xml/xmlns");
+    }
+    if (!it.value().is_string()) {
+      return make_error(ErrorCode::ValidationFailed,
+                        "namespace URI for prefix '" + pfx + "' must be a string");
+    }
+    const std::string uri = trim_ws(it.value().get<std::string>());
+    if (uri.empty() || uri.size() > 512) {
+      return make_error(ErrorCode::ValidationFailed,
+                        "namespace URI for prefix '" + pfx + "' must be 1..512 bytes");
+    }
+    normalized[pfx] = uri;
+  }
+  out_json = normalized.dump();
+  return {};
+}
+
 Result<void> parse_headers_field(const nlohmann::json& body, std::string& out_headers_json) {
   if (body.contains("headers")) {
     if (body["headers"].is_null()) {
@@ -300,7 +367,118 @@ Result<void> validate_feed_fields(const AppContext& ctx, const db::Feed& f,
   return {};
 }
 
-dsl::ArticleInput article_from_json(const nlohmann::json& j) {
+std::optional<std::string> json_scalar_to_attr_string(const nlohmann::json& v) {
+  if (v.is_string()) return v.get<std::string>();
+  if (v.is_boolean()) return v.get<bool>() ? "true" : "false";
+  if (v.is_number_integer()) return std::to_string(v.get<std::int64_t>());
+  if (v.is_number_unsigned()) return std::to_string(v.get<std::uint64_t>());
+  if (v.is_number_float()) return v.dump();
+  return std::nullopt;
+}
+
+void parse_ns_object(const nlohmann::json& obj, std::map<std::string, std::string>& dst) {
+  if (!obj.is_object()) return;
+  for (auto it = obj.begin(); it != obj.end(); ++it) {
+    if (!it.value().is_string()) continue;
+    const std::string pfx = trim_ws(it.key());
+    const std::string uri = trim_ws(it.value().get<std::string>());
+    if (!pfx.empty() && !uri.empty()) {
+      dst[pfx] = uri;
+    }
+  }
+}
+
+void append_custom_attr_from_kv(std::string_view raw_key, std::string_view raw_val,
+                                const std::map<std::string, std::string>& local_ns,
+                                const std::map<std::string, std::string>& configured_ns,
+                                std::vector<dsl::CustomAttrEntry>& dst) {
+  const std::string key = trim_ws(raw_key);
+  if (key.empty()) return;
+  const std::string val = trim_ws(raw_val);
+
+  auto resolve_uri = [&](const std::string& pfx) -> std::string {
+    if (pfx.empty()) return "";
+    if (auto it = local_ns.find(pfx); it != local_ns.end()) return it->second;
+    if (auto it = configured_ns.find(pfx); it != configured_ns.end()) return it->second;
+    return "";
+  };
+
+  dsl::CustomAttrEntry entry;
+  entry.value = val;
+  entry.is_flag = val.empty();
+
+  if (key.front() == '{') {
+    const auto close_pos = key.find('}');
+    if (close_pos != std::string::npos && close_pos > 1 && close_pos + 1 < key.size()) {
+      entry.namespace_uri = key.substr(1, close_pos - 1);
+      const std::string rem = key.substr(close_pos + 1);
+      if (const auto at_pos = rem.find('@'); at_pos != std::string::npos && at_pos + 1 < rem.size()) {
+        entry.parent_element = rem.substr(0, at_pos);
+        entry.parent_ns_uri = entry.namespace_uri;
+        entry.local_name = rem.substr(at_pos + 1);
+      } else {
+        entry.local_name = rem;
+      }
+      dst.push_back(std::move(entry));
+      return;
+    }
+  }
+
+  if (const auto at_pos = key.find('@'); at_pos != std::string::npos && at_pos > 0 && at_pos + 1 < key.size()) {
+    const std::string parent_part = key.substr(0, at_pos);
+    const std::string attr_part = key.substr(at_pos + 1);
+    if (const auto pcolon = parent_part.find(':'); pcolon != std::string::npos) {
+      entry.parent_prefix = parent_part.substr(0, pcolon);
+      entry.parent_element = parent_part.substr(pcolon + 1);
+      entry.parent_ns_uri = resolve_uri(entry.parent_prefix);
+    } else {
+      entry.parent_element = parent_part;
+    }
+    if (const auto acolon = attr_part.find(':'); acolon != std::string::npos) {
+      entry.prefix = attr_part.substr(0, acolon);
+      entry.local_name = attr_part.substr(acolon + 1);
+      entry.namespace_uri = resolve_uri(entry.prefix);
+    } else {
+      entry.prefix = entry.parent_prefix;
+      entry.namespace_uri = entry.parent_ns_uri;
+      entry.local_name = attr_part;
+    }
+    dst.push_back(std::move(entry));
+    return;
+  }
+
+  if (const auto colon = key.find(':'); colon != std::string::npos && colon > 0 && colon + 1 < key.size()) {
+    entry.prefix = key.substr(0, colon);
+    entry.local_name = key.substr(colon + 1);
+    entry.namespace_uri = resolve_uri(entry.prefix);
+  } else {
+    entry.local_name = key;
+  }
+  dst.push_back(std::move(entry));
+}
+
+void parse_custom_attrs_obj(const nlohmann::json& src,
+                            const std::map<std::string, std::string>& local_ns,
+                            const std::map<std::string, std::string>& configured_ns,
+                            std::vector<dsl::CustomAttrEntry>& dst) {
+  auto ingest = [&](const nlohmann::json& obj) {
+    if (!obj.is_object()) return;
+    for (auto it = obj.begin(); it != obj.end(); ++it) {
+      if (auto s = json_scalar_to_attr_string(it.value())) {
+        append_custom_attr_from_kv(it.key(), *s, local_ns, configured_ns, dst);
+      }
+    }
+  };
+  if (src.contains("attrs") && src["attrs"].is_object()) {
+    ingest(src["attrs"]);
+  } else if (src.contains("custom_attributes") && src["custom_attributes"].is_object()) {
+    ingest(src["custom_attributes"]);
+  }
+}
+
+dsl::ArticleInput article_from_json(
+    const nlohmann::json& j,
+    const std::map<std::string, std::string>& configured_namespaces = {}) {
   dsl::ArticleInput a;
   a.id = j.value("id", "");
   a.title = j.value("title", "");
@@ -357,6 +535,17 @@ dsl::ArticleInput article_from_json(const nlohmann::json& j) {
     if (fj.contains("url") && fj["url"].is_string()) a.feed_url = fj["url"].get<std::string>();
     if (fj.contains("link") && fj["link"].is_string()) a.feed_link = fj["link"].get<std::string>();
     if (fj.contains("language") && fj["language"].is_string()) a.feed_language = fj["language"].get<std::string>();
+    if (fj.contains("namespaces")) {
+      parse_ns_object(fj["namespaces"], a.feed_namespaces);
+    }
+  }
+  a.custom_namespaces = configured_namespaces;
+  if (j.contains("namespaces")) {
+    parse_ns_object(j["namespaces"], a.article_namespaces);
+  }
+  parse_custom_attrs_obj(j, a.article_namespaces, a.custom_namespaces, a.custom_attrs);
+  if (j.contains("feed") && j["feed"].is_object()) {
+    parse_custom_attrs_obj(j["feed"], a.feed_namespaces, a.custom_namespaces, a.feed_custom_attrs);
   }
   return a;
 }
@@ -370,7 +559,7 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
   r.add("GET", "/healthz", [ctx](http::Request&) -> asio::awaitable<http::Response> {
     auto ping = co_await ctx->db->exec([](db::Repository& repo) { return repo.ping(); });
     if (!ping) co_return http::Response::error(ping.error());
-    co_return http::Response::json(200, {{"status", "ok"}, {"version", "0.2.0"}});
+    co_return http::Response::json(200, {{"status", "ok"}, {"version", "0.3.0"}});
   });
 
   // --- Auth & Session ---
@@ -476,11 +665,22 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
     const bool dry_run_llm = body->value("dry_run_llm", true);
     const int max_items = std::clamp(body->value("max_items", 3), 1, 10);
 
+    const bool has_req_custom_ns = body->contains("custom_namespaces");
+    std::string req_custom_ns_json = "{}";
+    if (has_req_custom_ns) {
+      if (auto nr = parse_custom_namespaces_field(*body, req_custom_ns_json); !nr) {
+        co_return http::Response::error(nr.error());
+      }
+    }
+    const auto req_custom_ns =
+        has_req_custom_ns ? dsl::parse_namespaces_map(req_custom_ns_json)
+                          : std::map<std::string, std::string>{};
+
     std::vector<dsl::ArticleInput> articles;
     std::optional<std::int64_t> feed_id_ctx;
 
     if (body->contains("article") && (*body)["article"].is_object()) {
-      articles.push_back(article_from_json((*body)["article"]));
+      articles.push_back(article_from_json((*body)["article"], req_custom_ns));
     } else if (body->contains("feed_id") && (*body)["feed_id"].is_number_integer()) {
       const auto fid = (*body)["feed_id"].get<std::int64_t>();
       auto feed_res = co_await ctx->db->exec([uid = auth->user.id, fid](db::Repository& repo) {
@@ -491,12 +691,17 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
         co_return http::Response::error(Error{ErrorCode::NotFound, "feed not found"});
       }
       feed_id_ctx = fid;
-      auto fetched = co_await ctx->poller->fetch_sample_articles((*feed_res)->feed_url, max_items);
+      auto merged_ns = dsl::parse_namespaces_map((*feed_res)->custom_namespaces_json);
+      if (has_req_custom_ns) {
+        merged_ns = req_custom_ns;
+      }
+      auto fetched = co_await ctx->poller->fetch_sample_articles((*feed_res)->feed_url, max_items,
+                                                                 std::move(merged_ns));
       if (!fetched) co_return http::Response::error(fetched.error());
       articles = std::move(*fetched);
     } else if (body->contains("feed_url") && (*body)["feed_url"].is_string()) {
       auto fetched = co_await ctx->poller->fetch_sample_articles(
-          (*body)["feed_url"].get<std::string>(), max_items);
+          (*body)["feed_url"].get<std::string>(), max_items, req_custom_ns);
       if (!fetched) co_return http::Response::error(fetched.error());
       articles = std::move(*fetched);
     } else {
@@ -514,9 +719,14 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
       opts.dry_run_llm = dry_run_llm;
 
       auto er = co_await ctx->dsl->evaluate(rules, art, opts);
+      nlohmann::json detected_ns = nlohmann::json::object();
+      for (const auto& [pfx, uri] : art.feed_namespaces) detected_ns[pfx] = uri;
+      for (const auto& [pfx, uri] : art.article_namespaces) detected_ns[pfx] = uri;
       nlohmann::json entry = {
           {"article_title", art.title},
           {"article_link", art.link},
+          {"custom_attributes", art.custom_attrs_to_json()},
+          {"detected_namespaces", std::move(detected_ns)},
       };
       if (!er) {
         entry["ok"] = false;
@@ -860,6 +1070,9 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
     f.filter_expr = body->value("filter_expr", "");
     f.title_expr = body->value("title_expr", "");
     f.description_expr = body->value("description_expr", "");
+    if (auto nr = parse_custom_namespaces_field(*body, f.custom_namespaces_json); !nr) {
+      co_return http::Response::error(nr.error());
+    }
     f.next_fetch_at = now;
     f.created_at = now;
     f.updated_at = now;
@@ -966,6 +1179,9 @@ http::Router build_router(std::shared_ptr<AppContext> ctx) {
     }
     if (body->contains("description_expr") && (*body)["description_expr"].is_string()) {
       f.description_expr = (*body)["description_expr"].get<std::string>();
+    }
+    if (auto nr = parse_custom_namespaces_field(*body, f.custom_namespaces_json); !nr) {
+      co_return http::Response::error(nr.error());
     }
     if (body->contains("webhook_id")) {
       if ((*body)["webhook_id"].is_null()) {

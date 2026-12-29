@@ -6,6 +6,7 @@
 #include <dsl/parser.hpp>
 #include <http/http_client.hpp>
 #include <http/http_server.hpp>
+#include <librss/parser.hpp>
 #include <llm/llm_service.hpp>
 
 #include <boost/asio/co_spawn.hpp>
@@ -482,4 +483,122 @@ TEST(DslLlmIntegrationTest, MemoizationQuotasDryRunReloadAndRedaction) {
   std::filesystem::remove(tmp_db);
   std::filesystem::remove(tmp_db.string() + "-wal");
   std::filesystem::remove(tmp_db.string() + "-shm");
+}
+
+TEST(DslCustomNamespaceTest, CoversAllSixXmlFormsAttrBoolAliasAndMapOperations) {
+  boost::asio::io_context ioc;
+  dsl::DslEngine engine(nullptr, nullptr);
+
+  const std::string xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:x="https://alice.blog/ns" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel x:tier="team">
+    <title>Alice Blog</title>
+    <link>https://alice.blog/</link>
+    <description>Notes</description>
+    <item x:skip-push="true" skip-push="false" x:topic="life">
+      <title>F1 F2 F4 F5 F6 Post</title>
+      <link>https://alice.blog/p1</link>
+      <x:audience>public</x:audience>
+      <x:audience>team</x:audience>
+      <x:flag/>
+      <x:meta skip-push="yes" level="draft"/>
+    </item>
+    <item x:skip-push="false">
+      <title>Normal Post</title>
+      <link>https://alice.blog/p2</link>
+    </item>
+    <item>
+      <title>Flag Post</title>
+      <link>https://alice.blog/p3</link>
+      <x:skip-push/>
+    </item>
+    <item custom:skip-push="1">
+      <title>Undeclared Prefix Post</title>
+      <link>https://alice.blog/p4</link>
+    </item>
+  </channel>
+</rss>)";
+
+  librss::ParseOptions popts{};
+  popts.mode = librss::ParseMode::Lenient;
+  auto parsed = librss::parse(xml, popts);
+  ASSERT_TRUE(parsed.has_value()) << librss::format_error(parsed.error());
+  ASSERT_EQ(parsed->items.size(), 4U);
+
+  const std::map<std::string, std::string> alias_cfg = {{"my", "https://alice.blog/ns"}};
+  const auto a0 = dsl::ArticleInput::from_librss(parsed->items[0], *parsed, "https://alice.blog/rss.xml", alias_cfg);
+  const auto a1 = dsl::ArticleInput::from_librss(parsed->items[1], *parsed, "https://alice.blog/rss.xml", alias_cfg);
+  const auto a2 = dsl::ArticleInput::from_librss(parsed->items[2], *parsed, "https://alice.blog/rss.xml", alias_cfg);
+  const auto a3 = dsl::ArticleInput::from_librss(parsed->items[3], *parsed, "https://alice.blog/rss.xml", alias_cfg);
+
+  // Standard namespaces like dc are filtered from feed_namespaces
+  EXPECT_FALSE(a0.feed_namespaces.contains("dc"));
+  EXPECT_EQ(a0.feed_namespaces.at("x"), "https://alice.blog/ns");
+
+  // Alias remapping, Clark notation, nested attr@ syntax, attr_list, feed_attr, Map indexing, method chaining
+  {
+    dsl::RuleSet rules;
+    rules.filter_expr =
+        R"(attr_bool("my:skip-push") and attr_bool("my", "skip-push") and not attr_bool("skip-push") and has_attr("my:flag") and attr_bool("flag") and attr_bool("meta@skip-push") and contains(attr_list("my:audience"), "public") and has_feed_attr("my:tier") and feed_attr("my:tier") == "team" and attrs["my:topic"] == "life" and ("my:topic" in attrs) and contains(attrs, "my:topic") and len(attrs) > 0 and "my:flag".attr_bool())";
+    rules.title_expr = R"(attrs["missing"] ?? attr("{https://alice.blog/ns}topic") ?? "none")";
+    rules.description_expr = R"(attr("meta@level") ?? "")";
+
+    auto v = engine.validate(rules);
+    ASSERT_TRUE(v.valid) << v.to_json().dump();
+
+    auto r = run_coro(ioc, engine.evaluate(rules, a0));
+    ASSERT_TRUE(r.has_value()) << r.error().message;
+    EXPECT_TRUE(r->matched);
+    EXPECT_EQ(r->title, "life");
+    EXPECT_EQ(r->description, "draft");
+  }
+
+  // attr_bool("skip-push") safety: false/0 -> push, true/""/1 -> skip
+  {
+    dsl::RuleSet rules;
+    rules.filter_expr = R"(not attr_bool("skip-push"))";
+
+    auto r1 = run_coro(ioc, engine.evaluate(rules, a1));
+    ASSERT_TRUE(r1.has_value());
+    EXPECT_TRUE(r1->matched);  // x:skip-push="false"
+
+    auto r2 = run_coro(ioc, engine.evaluate(rules, a2));
+    ASSERT_TRUE(r2.has_value());
+    EXPECT_FALSE(r2->matched);  // <x:skip-push/>
+
+    auto r3 = run_coro(ioc, engine.evaluate(rules, a3));
+    ASSERT_TRUE(r3.has_value());
+    EXPECT_FALSE(r3->matched);  // custom:skip-push="1"
+  }
+
+  // custom_attrs_to_json uses configured alias prefix and maps empty flag to "true"
+  const auto snap = a2.custom_attrs_to_json();
+  ASSERT_TRUE(snap.is_object());
+  EXPECT_EQ(snap.value("my:skip-push", ""), "true");
+
+  // Missing attribute returns false for attr_bool and null for attr
+  {
+    const auto empty_art = make_sample_article();
+    dsl::RuleSet rules;
+    rules.filter_expr = R"(not attr_bool("skip-push") and not has_attr("skip-push"))";
+    rules.title_expr = R"(attr("skip-push") ?? "absent")";
+    auto r = run_coro(ioc, engine.evaluate(rules, empty_art));
+    ASSERT_TRUE(r.has_value());
+    EXPECT_TRUE(r->matched);
+    EXPECT_EQ(r->title, "absent");
+  }
+
+  // reference_json reflects updated Map-aware contains/len signatures
+  {
+    const auto ref = engine.reference_json();
+    std::string contains_sig;
+    std::string len_sig;
+    for (const auto& fn : ref.at("functions")) {
+      const auto name = fn.value("name", "");
+      if (name == "contains") contains_sig = fn.value("signature", "");
+      if (name == "len") len_sig = fn.value("signature", "");
+    }
+    EXPECT_EQ(contains_sig, "contains(text_or_list_or_map, sub)");
+    EXPECT_EQ(len_sig, "len(text_or_list_or_map)");
+  }
 }

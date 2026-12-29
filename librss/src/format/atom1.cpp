@@ -137,30 +137,16 @@ public:
         out_.append("/>");
     }
 
-    void write_extension(std::size_t depth, const ExtensionNode& node) {
+    void write_extension(std::size_t depth,
+                         const ExtensionNode& node,
+                         const std::flat_map<std::string, std::string>& active_ns) {
         const std::string qname =
             node.prefix.empty() ? node.name : std::format("{}:{}", node.prefix, node.name);
         line_indent(depth);
         out_.push_back('<');
         out_.append(qname);
-        if (!node.namespace_uri.empty()) {
-            const std::string xmlns_key =
-                node.prefix.empty() ? "xmlns" : std::format("xmlns:{}", node.prefix);
-            if (!node.attributes.contains(xmlns_key)) {
-                out_.push_back(' ');
-                out_.append(xmlns_key);
-                out_.append("=\"");
-                out_.append(xml::escape_xml_attr(node.namespace_uri));
-                out_.push_back('"');
-            }
-        }
-        for (const auto& [k, v] : node.attributes) {
-            out_.push_back(' ');
-            out_.append(k);
-            out_.append("=\"");
-            out_.append(xml::escape_xml_attr(v));
-            out_.push_back('"');
-        }
+        std::flat_map<std::string, std::string> child_ns;
+        append_extension_opening_attrs(out_, node, active_ns, child_ns);
         if (node.text.empty() && node.children.empty()) {
             out_.append("/>");
             return;
@@ -171,13 +157,18 @@ public:
         }
         if (!node.children.empty()) {
             for (const auto& ch : node.children) {
-                write_extension(depth + 1U, ch);
+                write_extension(depth + 1U, ch, child_ns);
             }
             line_indent(depth);
         }
         out_.append("</");
         out_.append(qname);
         out_.push_back('>');
+    }
+
+    void write_custom_attrs(std::span<const ExtensionAttribute> attrs,
+                            const std::flat_map<std::string, std::string>& active_ns) {
+        append_element_custom_attributes(out_, attrs, active_ns);
     }
 
     [[nodiscard]] std::string finish() {
@@ -277,6 +268,7 @@ std::expected<Item, Error> parse_atom_entry(const xml::XmlElement& elem,
                                             const ParseOptions& options,
                                             const DiagnosticSink& diag) {
     Item item{};
+    append_item_custom_attributes(elem.attributes, FeedFormat::Atom1, item, options);
 
     for (const auto& child : elem.children) {
         if (!is_atom_ns(child.namespace_uri)) {
@@ -428,10 +420,8 @@ std::expected<Feed, Error> parse_atom1_document(const xml::XmlElement& root,
                                                 const DiagnosticSink& diag) {
     Feed feed{};
     feed.format = FeedFormat::Atom1;
-
-    if (const auto lang = root.attr_ns(xml::ns::kXml, "lang"); lang && !trim_ascii(*lang).empty()) {
-        feed.language = std::string{trim_ascii(*lang)};
-    }
+    append_declared_namespaces(root.declared_namespaces, feed, options);
+    append_feed_custom_attributes(root.attributes, FeedFormat::Atom1, feed, options);
 
     for (const auto& child : root.children) {
         if (is_atom_ns(child.namespace_uri) && child.local_name == "entry") {
@@ -468,6 +458,17 @@ std::expected<std::string, Error> serialize_atom1_feed(const Feed& feed,
         }
     }
 
+    std::flat_map<std::string, std::string> fixed_root_ns;
+    if (use_media_ns) {
+        fixed_root_ns.insert_or_assign("media", std::string{xml::ns::kMediaHttp});
+    }
+    const auto custom_root_ns =
+        collect_root_custom_namespaces(feed, fixed_root_ns, options.include_extensions);
+    std::flat_map<std::string, std::string> active_ns = fixed_root_ns;
+    for (const auto& [pfx, uri] : custom_root_ns) {
+        active_ns.insert_or_assign(pfx, uri);
+    }
+
     AtomWriter w(options);
     if (options.include_xml_declaration) {
         w.raw("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
@@ -478,10 +479,20 @@ std::expected<std::string, Error> serialize_atom1_feed(const Feed& feed,
     if (use_media_ns) {
         w.raw(" xmlns:media=\"http://search.yahoo.com/mrss/\"");
     }
+    for (const auto& [pfx, uri] : custom_root_ns) {
+        w.raw(" xmlns:");
+        w.raw(pfx);
+        w.raw("=\"");
+        w.raw(xml::escape_xml_attr(uri));
+        w.raw("\"");
+    }
     if (feed.language) {
         w.raw(" xml:lang=\"");
         w.raw(xml::escape_xml_attr(*feed.language));
         w.raw("\"");
+    }
+    if (options.include_extensions && !feed.attributes.empty()) {
+        w.write_custom_attrs(feed.attributes, active_ns);
     }
     w.raw(">");
 
@@ -560,14 +571,18 @@ std::expected<std::string, Error> serialize_atom1_feed(const Feed& feed,
     }
     if (options.include_extensions) {
         for (const auto& ext : feed.extensions) {
-            w.write_extension(1U, ext);
+            w.write_extension(1U, ext, active_ns);
         }
     }
 
     for (std::size_t idx = 0; idx < feed.items.size(); ++idx) {
         const auto& item = feed.items[idx];
         w.line_indent(1U);
-        w.raw("<entry>");
+        w.raw("<entry");
+        if (options.include_extensions && !item.attributes.empty()) {
+            w.write_custom_attrs(item.attributes, active_ns);
+        }
+        w.raw(">");
 
         const std::string entry_id =
             item.id ? *item.id
@@ -672,7 +687,7 @@ std::expected<std::string, Error> serialize_atom1_feed(const Feed& feed,
         }
         if (options.include_extensions) {
             for (const auto& ext : item.extensions) {
-                w.write_extension(2U, ext);
+                w.write_extension(2U, ext, active_ns);
             }
         }
 

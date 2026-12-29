@@ -1152,4 +1152,283 @@ describe('Xiaodouni CTF Blog Bot UI', () => {
     expect(screen.getByText('Alice 的安全博客')).toBeInTheDocument();
     expect(screen.queryByText('Captain 的个人博客')).not.toBeInTheDocument();
   });
+
+  it('supports skip-push preset in FeedsPage modal and displays custom_attributes badges on synced articles', async () => {
+    let createdPayload: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/mascot/manifest.json')) return new Response('', { status: 404 });
+      if (url.includes('/api/v1/me')) {
+        return new Response(
+          JSON.stringify({
+            user: {
+              id: 2,
+              issuer: 'https://sso.example.com',
+              subject: 'alice',
+              email: 'alice@ctf.test',
+              display_name: 'Alice',
+              avatar_url: '',
+              role: 'user',
+              is_active: true,
+              created_at: 1700000000,
+              last_login_at: 1700000000,
+            },
+            csrf_token: 'alice-csrf',
+            limits: {
+              min_poll_interval_seconds: 60,
+              max_poll_interval_seconds: 86400,
+              default_poll_interval_seconds: 900,
+              max_feeds_per_user: 50,
+              max_webhooks_per_user: 10,
+              max_llm_calls_per_article: 3,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/channels')) {
+        return new Response(
+          JSON.stringify({
+            channels: [{ id: 1, name: '战队交流群', is_default: true, is_enabled: true }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/feeds/10/articles')) {
+        return new Response(
+          JSON.stringify({
+            articles: [
+              {
+                id: 101,
+                feed_id: 10,
+                identity_key: 'skip-1',
+                article_url: 'https://alice.blog/diary',
+                raw_title: '周末随记',
+                published_at: 1700001000,
+                matched: false,
+                rendered_title: '',
+                rendered_description: '',
+                eval_error: '',
+                custom_attributes: { 'rsscat:skip-push': 'true', 'rsscat:topic': 'life' },
+                first_seen_at: 1700001000,
+                last_seen_at: 1700001000,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/feeds') && init?.method === 'POST') {
+        createdPayload = JSON.parse(String(init.body));
+        return new Response(
+          JSON.stringify({
+            feed: {
+              id: 11,
+              webhook_id: 1,
+              name: String(createdPayload?.name ?? ''),
+              feed_url: String(createdPayload?.feed_url ?? ''),
+              site_url: '',
+              interval_seconds: 900,
+              is_enabled: true,
+              skip_initial_items: true,
+              notify_on_update: false,
+              filter_expr: String(createdPayload?.filter_expr ?? ''),
+              title_expr: '',
+              description_expr: '',
+              custom_namespaces: {},
+              is_seeded: false,
+              next_fetch_at: 1700002000,
+              last_fetch_at: null,
+              last_success_at: null,
+              last_error: '',
+              consecutive_failures: 0,
+              created_at: 1700000000,
+              updated_at: 1700000000,
+            },
+            dsl_warnings: [],
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/feeds')) {
+        return new Response(
+          JSON.stringify({
+            feeds: [
+              {
+                id: 10,
+                webhook_id: 1,
+                name: 'Alice NS Blog',
+                feed_url: 'https://alice.blog/atom.xml',
+                site_url: 'https://alice.blog',
+                interval_seconds: 900,
+                is_enabled: true,
+                skip_initial_items: true,
+                notify_on_update: false,
+                filter_expr: 'not attr_bool("skip-push")',
+                title_expr: '',
+                description_expr: '',
+                custom_namespaces: { rsscat: 'https://rsscat.buptmerak.cn/ns' },
+                is_seeded: true,
+                next_fetch_at: 1700002000,
+                last_fetch_at: 1700001000,
+                last_success_at: 1700001000,
+                last_error: '',
+                consecutive_failures: 0,
+                created_at: 1700000000,
+                updated_at: 1700000000,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<FeedsPage />, ['/feeds']);
+
+    expect(await screen.findByText('Alice NS Blog')).toBeInTheDocument();
+    expect(screen.getByText('已启用 skip-push 标记跳过')).toBeInTheDocument();
+
+    // Open synced articles modal and confirm custom_attributes badge
+    await user.click(screen.getByRole('button', { name: '文章' }));
+    expect(await screen.findByText('周末随记')).toBeInTheDocument();
+    expect(screen.getByText('rsscat:skip-push: true')).toBeInTheDocument();
+    expect(screen.getByText('rsscat:topic: life')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+
+    // Open create modal, select skip-push preset, and submit
+    await user.click(screen.getByRole('button', { name: /直接填写 RSS/ }));
+    await user.type(screen.getByPlaceholderText('例如：Alice 的 CTF 笔记'), 'NS Test Blog');
+    await user.type(
+      screen.getByPlaceholderText('https://yourname.github.io/atom.xml'),
+      'https://alice.blog/ns.xml',
+    );
+    await user.click(screen.getByRole('button', { name: '识别 skip-push 标记跳过' }));
+    await user.click(screen.getByRole('button', { name: '保存博客' }));
+
+    expect(createdPayload).not.toBeNull();
+    expect(createdPayload?.['filter_expr']).toBe('not attr_bool("skip-push")');
+  });
+
+  it('sends article.attrs on skip-push sample preview and switches to custom_ns docs tab in DslStudioPage', async () => {
+    let previewBody: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/mascot/manifest.json')) return new Response('', { status: 404 });
+      if (url.includes('/api/v1/me')) {
+        return new Response(
+          JSON.stringify({
+            user: {
+              id: 2,
+              issuer: 'https://sso.example.com',
+              subject: 'alice',
+              email: 'alice@ctf.test',
+              display_name: 'Alice',
+              avatar_url: '',
+              role: 'user',
+              is_active: true,
+              created_at: 1700000000,
+              last_login_at: 1700000000,
+            },
+            csrf_token: 'alice-csrf',
+            limits: {
+              min_poll_interval_seconds: 60,
+              max_poll_interval_seconds: 86400,
+              default_poll_interval_seconds: 900,
+              max_feeds_per_user: 50,
+              max_webhooks_per_user: 10,
+              max_llm_calls_per_article: 3,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/feeds')) {
+        return new Response(JSON.stringify({ feeds: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/dsl/reference')) {
+        return new Response(
+          JSON.stringify({
+            syntax: {
+              operators: [],
+              template_strings: '',
+              method_syntax: '',
+              short_circuit: '',
+            },
+            variables: { shortcuts: ['title', 'attrs'], article: ['article.attrs'], feed: ['feed.attrs'] },
+            functions: [
+              {
+                name: 'attr_bool',
+                signature: 'attr_bool(name) / attr_bool(ns, name)',
+                description: '',
+                example: 'not attr_bool("skip-push")',
+              },
+            ],
+            examples: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/dsl/validate')) {
+        return new Response(JSON.stringify({ valid: true, issues: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/dsl/preview') && init?.method === 'POST') {
+        previewBody = JSON.parse(String(init.body));
+        return new Response(
+          JSON.stringify({
+            validation: { valid: true, issues: [] },
+            dry_run_llm: true,
+            results: [
+              {
+                article_title: '个人随手记（已标 skip-push）',
+                article_link: 'https://blog.example.com/posts/sample',
+                ok: true,
+                matched: false,
+                custom_attributes: { 'rsscat:skip-push': 'true' },
+                detected_namespaces: { rsscat: 'https://rsscat.buptmerak.cn/ns' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<DslStudioPage />, ['/dsl']);
+
+    // Click skip-push sample preset and run preview
+    await user.click(await screen.findByRole('button', { name: '带 skip-push 示例' }));
+    await user.click(screen.getByRole('button', { name: '预览效果' }));
+
+    expect(previewBody).not.toBeNull();
+    const article = (previewBody as Record<string, unknown> | null)?.['article'] as
+      | Record<string, unknown>
+      | undefined;
+    expect(article?.['attrs']).toEqual({ 'rsscat:skip-push': 'true' });
+
+    expect(await screen.findByText('已过滤，不推群')).toBeInTheDocument();
+    expect(screen.getByText('xmlns:rsscat="https://rsscat.buptmerak.cn/ns"')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'rsscat:skip-push="true"' })).toBeInTheDocument();
+
+    // Switch to Custom NS docs tab
+    await user.click(screen.getByRole('tab', { name: '自定义 NS 与属性' }));
+    expect(await screen.findByText('Atom 1.0 属性写法（推荐）')).toBeInTheDocument();
+    expect(screen.getByText('RSS 2.0 属性或扩展子元素写法')).toBeInTheDocument();
+  });
 });

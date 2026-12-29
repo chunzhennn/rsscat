@@ -65,7 +65,7 @@ const rsscatDslLanguage = StreamLanguage.define({
       const word = stream.current();
       if (['and', 'or', 'not', 'in'].includes(word)) return 'keyword';
       if (['true', 'false', 'null'].includes(word)) return 'atom';
-      if (['article', 'feed', 'title', 'link', 'summary', 'content', 'plain_content', 'author', 'authors', 'tags'].includes(word)) {
+      if (['article', 'feed', 'title', 'link', 'summary', 'content', 'plain_content', 'author', 'authors', 'tags', 'attrs'].includes(word)) {
         return 'variableName';
       }
       if (stream.peek() === '(') return 'function';
@@ -153,6 +153,11 @@ export const DslEditor: React.FC<DslEditorProps> = ({
     for (const kw of ['and', 'or', 'not', 'in', 'not in', 'true', 'false', 'null']) {
       list.push({ label: kw, type: 'keyword', detail: '关键字 / 常量' });
     }
+    list.push({
+      label: 'not attr_bool("skip-push")',
+      type: 'snippet',
+      detail: '跳过带 skip-push 标记的文章',
+    });
     return list;
   }, [reference]);
 

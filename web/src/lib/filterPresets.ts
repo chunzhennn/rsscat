@@ -1,5 +1,5 @@
 export interface FilterPreset {
-  id: 'all' | 'no_life' | 'ctf_only' | 'exclude_diary';
+  id: 'all' | 'skip_push' | 'no_life' | 'ctf_only' | 'exclude_diary';
   label: string;
   shortDesc: string;
   filter_expr: string;
@@ -11,6 +11,12 @@ export const CTF_FILTER_PRESETS: FilterPreset[] = [
     label: '全部文章都推送',
     shortDesc: '博客里的每一篇新文章都会推送到群里',
     filter_expr: '',
+  },
+  {
+    id: 'skip_push',
+    label: '识别 skip-push 标记跳过',
+    shortDesc: '当文章在 RSS/Atom 中带有 skip-push 自定义属性或扩展标签时自动跳过推送',
+    filter_expr: 'not attr_bool("skip-push")',
   },
   {
     id: 'no_life',

@@ -87,3 +87,32 @@ TEST(BotUtilsTest, FeedDiffAddedUpdatedRemovedAndCustomKey) {
     auto diff_custom = librss::diff_feeds(prev, prev, by_title);
     EXPECT_TRUE(diff_custom.empty());
 }
+
+TEST(BotUtilsTest, ContentHashIncludesCustomAttributesAndExtensions) {
+    librss::Item base{};
+    base.id = "1";
+    base.title = librss::Text{"Post 1", librss::TextType::Plain};
+    const auto h_base = librss::item_content_hash(base);
+
+    librss::Item with_attr = base;
+    with_attr.attributes.push_back(librss::ExtensionAttribute{
+        .namespace_uri = "https://rsscat.buptmerak.cn/ns",
+        .prefix = "rsscat",
+        .name = "skip-push",
+        .raw_name = "rsscat:skip-push",
+        .value = "true",
+    });
+    const auto h_attr = librss::item_content_hash(with_attr);
+    EXPECT_NE(h_base, h_attr);
+
+    librss::Item with_ext = base;
+    librss::ExtensionNode node{};
+    node.namespace_uri = "https://rsscat.buptmerak.cn/ns";
+    node.prefix = "rsscat";
+    node.name = "skip-push";
+    node.text = "true";
+    with_ext.extensions.push_back(std::move(node));
+    const auto h_ext = librss::item_content_hash(with_ext);
+    EXPECT_NE(h_base, h_ext);
+    EXPECT_NE(h_attr, h_ext);
+}

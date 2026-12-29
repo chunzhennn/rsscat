@@ -61,6 +61,7 @@ public:
 
         // First pass: collect xmlns declarations and xml:base
         std::optional<std::string_view> xml_base_attr;
+        std::vector<std::pair<std::string, std::string>> declared_ns;
         for (const auto& raw_attr : tok.attributes) {
             if (raw_attr.name == "xmlns") {
                 frame.default_ns = raw_attr.value;
@@ -68,6 +69,7 @@ public:
                 const auto prefix = raw_attr.name.substr(6U);
                 if (!prefix.empty()) {
                     frame.prefixes.emplace_back(std::string{prefix}, raw_attr.value);
+                    declared_ns.emplace_back(std::string{prefix}, raw_attr.value);
                 }
             } else if (raw_attr.name == "xml:base") {
                 xml_base_attr = raw_attr.value;
@@ -88,6 +90,7 @@ public:
         elem.raw_name = std::string{tok.name};
         elem.base_url = frames_.back().base_url;
         elem.location = tok.location;
+        elem.declared_namespaces = std::move(declared_ns);
 
         if (auto res = split_and_resolve_name(tok.name,
                                               true,
@@ -581,7 +584,8 @@ stream_feed_elements(std::string_view utf8_xml,
                      const ParseOptions& options,
                      const DiagnosticSink& diag,
                      std::function_ref<std::expected<bool, Error>(const StreamRootInfo&)> on_root,
-                     std::function_ref<std::expected<bool, Error>(XmlElement&&)> on_child) {
+                     std::function_ref<std::expected<bool, Error>(XmlElement&&)> on_child,
+                     std::function_ref<void(const StreamRootInfo&)> on_channel) {
     Tokenizer tokenizer(utf8_xml, options, diag);
     NamespaceStack ns_stack(options.base_url);
 
@@ -626,6 +630,7 @@ stream_feed_elements(std::string_view utf8_xml,
         .namespace_uri = root_elem_res->namespace_uri,
         .base_url = root_elem_res->base_url,
         .attributes = root_elem_res->attributes,
+        .declared_namespaces = root_elem_res->declared_namespaces,
     };
 
     auto keep_going = on_root(root_info);
@@ -690,6 +695,16 @@ stream_feed_elements(std::string_view utf8_xml,
                         return std::unexpected(chan_elem.error());
                     }
                     if (iequals_ascii(chan_elem->local_name, "channel")) {
+                        const StreamRootInfo chan_info{
+                            .raw_name = chan_elem->raw_name,
+                            .prefix = chan_elem->prefix,
+                            .local_name = chan_elem->local_name,
+                            .namespace_uri = chan_elem->namespace_uri,
+                            .base_url = chan_elem->base_url,
+                            .attributes = chan_elem->attributes,
+                            .declared_namespaces = chan_elem->declared_namespaces,
+                        };
+                        on_channel(chan_info);
                         if (tok.self_closing) {
                             ns_stack.end_element();
                             return {};

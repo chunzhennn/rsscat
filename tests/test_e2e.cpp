@@ -226,6 +226,21 @@ TEST(WebhookTemplateAndSigningTest, SafeJsonEscapingPresetsHeadersAndHmac) {
   const std::string sig = webhook::compute_signature_header("whsec_test", "1740000000", R"({"ok":true})");
   EXPECT_TRUE(sig.starts_with("sha256="));
   EXPECT_EQ(sig, "sha256=" + crypto::hmac_sha256_hex("whsec_test", R"(1740000000.{"ok":true})"));
+
+  // 4. Custom attribute template variables
+  auto p3 = payload;
+  p3.custom_attributes = {{"rsscat:topic", "web"}, {"rsscat:tier", "pro"}};
+  auto rendered_attr = webhook::render_webhook_body(
+      R"({"topic":"{{attr:rsscat:topic}}","short":"{{attr:topic}}","missing":"{{attr:none}}","raw_json":"{{attrs_json}}","attrs":{{$custom_attributes}}})",
+      p3);
+  ASSERT_TRUE(rendered_attr.has_value()) << rendered_attr.error().message;
+  auto aj = nlohmann::json::parse(rendered_attr->body);
+  EXPECT_EQ(aj["topic"], "web");
+  EXPECT_EQ(aj["short"], "web");
+  EXPECT_EQ(aj["missing"], "");
+  EXPECT_EQ(aj["attrs"]["rsscat:topic"], "web");
+  EXPECT_EQ(aj["attrs"]["rsscat:tier"], "pro");
+  EXPECT_EQ(nlohmann::json::parse(aj["raw_json"].get<std::string>())["rsscat:topic"], "web");
 }
 
 TEST(FullEndToEndPipelineAndIsolationTest, DiscoverPollDslLlmWebhookRetryAndRbac) {
@@ -1429,6 +1444,264 @@ TEST(AdminFeedsInspectionAndOwnBlogTest, AdminInspectsAllUsersAndAdminsBlogsWhil
   ASSERT_EQ(after_del.status, 200);
   EXPECT_EQ(nlohmann::json::parse(after_del.body)["feeds"].size(), 2U);
 
+  api_server.stop();
+  work_guard.reset();
+  io_threads.clear();
+  database->shutdown();
+  std::filesystem::remove(tmp_db);
+  std::filesystem::remove(tmp_db.string() + "-wal");
+  std::filesystem::remove(tmp_db.string() + "-shm");
+}
+
+TEST(CustomNamespaceAndAttributesE2ETest, SkipPushFilterPreviewArticlesAndValidation) {
+  const auto tmp_db = std::filesystem::temp_directory_path() / "rsscat_test_custom_ns_e2e.db";
+  std::filesystem::remove(tmp_db);
+  std::filesystem::remove(tmp_db.string() + "-wal");
+  std::filesystem::remove(tmp_db.string() + "-shm");
+
+  auto db_res = db::Database::open(tmp_db.string());
+  ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+  auto database = *db_res;
+
+  boost::asio::io_context ioc(4);
+
+  std::uint16_t blog_port = 0;
+  http::Router blog_router;
+  blog_router.add("GET", "/atom.xml", [&](http::Request&) -> boost::asio::awaitable<http::Response> {
+    const std::string base = "http://127.0.0.1:" + std::to_string(blog_port);
+    http::Response r;
+    r.status = 200;
+    r.content_type = "application/atom+xml; charset=utf-8";
+    r.body = R"(<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom" xmlns:rsscat="https://rsscat.buptmerak.cn/ns">
+      <title>Alice NS Blog</title>
+      <id>)" + base + R"(/</id>
+      <updated>2026-04-12T10:00:00Z</updated>
+      <entry rsscat:skip-push="true" rsscat:topic="diary">
+        <id>)" + base + R"(/posts/skip-me</id>
+        <title>周末随手记</title>
+        <link href=")" + base + R"(/posts/skip-me"/>
+        <updated>2026-04-12T10:00:00Z</updated>
+        <summary>不希望推送到群的日常。</summary>
+      </entry>
+      <entry rsscat:topic="web">
+        <id>)" + base + R"(/posts/push-me</id>
+        <title>SSRF Writeup</title>
+        <link href=")" + base + R"(/posts/push-me"/>
+        <updated>2026-04-12T11:00:00Z</updated>
+        <summary>一篇值得推送的 Web 题解。</summary>
+      </entry>
+    </feed>)";
+    co_return r;
+  });
+
+  http::ServerOptions blog_opts;
+  blog_opts.bind = "127.0.0.1";
+  blog_opts.port = 0;
+  http::HttpServer blog_server(ioc, blog_opts, std::move(blog_router));
+  ASSERT_TRUE(blog_server.start().has_value());
+  blog_port = blog_server.bound_port();
+  const std::string feed_url = "http://127.0.0.1:" + std::to_string(blog_port) + "/atom.xml";
+
+  std::mutex hook_mu;
+  std::vector<std::string> hook_bodies;
+  http::Router hook_router;
+  hook_router.add("POST", "/hook", [&](http::Request& req) -> boost::asio::awaitable<http::Response> {
+    std::lock_guard lock(hook_mu);
+    hook_bodies.push_back(req.body);
+    co_return http::Response::json(200, {{"ok", true}});
+  });
+
+  http::ServerOptions hook_opts;
+  hook_opts.bind = "127.0.0.1";
+  hook_opts.port = 0;
+  http::HttpServer hook_server(ioc, hook_opts, std::move(hook_router));
+  ASSERT_TRUE(hook_server.start().has_value());
+  const std::string hook_url =
+      "http://127.0.0.1:" + std::to_string(hook_server.bound_port()) + "/hook";
+
+  auto cfg = make_e2e_config(tmp_db.string());
+  auto http_client = std::make_shared<http::HttpClient>();
+  auto oauth_service = std::make_shared<auth::OAuthService>(cfg, database, http_client);
+  auto llm_transport = std::make_shared<E2EMockLlmTransport>();
+  auto llm_service = std::make_shared<llm_svc::LlmService>(cfg.llm, database, llm_transport);
+  auto article_fetcher =
+      std::make_shared<article::ArticleFetcher>(http_client, cfg.security.parsed_feed_allow_cidrs);
+  auto dsl_engine = std::make_shared<dsl::DslEngine>(llm_service, article_fetcher);
+  auto delivery_worker = std::make_shared<webhook::DeliveryWorker>(
+      ioc, database, http_client, cfg.security.parsed_webhook_allow_cidrs);
+  auto feed_poller = std::make_shared<poller::FeedPoller>(
+      ioc, cfg.security, database, http_client, dsl_engine, delivery_worker);
+
+  auto app_ctx = std::make_shared<api::AppContext>();
+  app_ctx->config = cfg;
+  app_ctx->db = database;
+  app_ctx->oauth = oauth_service;
+  app_ctx->llm = llm_service;
+  app_ctx->dsl = dsl_engine;
+  app_ctx->delivery_worker = delivery_worker;
+  app_ctx->poller = feed_poller;
+
+  http::ServerOptions api_opts;
+  api_opts.bind = "127.0.0.1";
+  api_opts.port = 0;
+  http::HttpServer api_server(ioc, api_opts, api::build_router(app_ctx));
+  ASSERT_TRUE(api_server.start().has_value());
+  const std::string api_base = "http://127.0.0.1:" + std::to_string(api_server.bound_port());
+
+  auto work_guard = boost::asio::make_work_guard(ioc);
+  std::vector<std::jthread> io_threads;
+  for (int i = 0; i < 2; ++i) {
+    io_threads.emplace_back([&ioc] { ioc.run(); });
+  }
+
+  auto api_call = [&](std::string method, std::string path, const SessionCreds* creds,
+                      const nlohmann::json& json_body = nullptr) -> http::ClientResponse {
+    http::ClientRequest req;
+    req.method = std::move(method);
+    req.url = api_base + path;
+    req.ssrf_check = false;
+    req.max_redirects = 0;
+    if (creds) {
+      req.headers.emplace_back("Cookie", creds->cookie_header);
+      if (req.method != "GET" && req.method != "HEAD") {
+        req.headers.emplace_back("X-CSRF-Token", creds->csrf_token);
+      }
+    }
+    if (!json_body.is_null()) {
+      req.headers.emplace_back("Content-Type", "application/json");
+      req.body = json_body.dump();
+    }
+    auto fut = boost::asio::co_spawn(ioc, http_client->send(std::move(req)), boost::asio::use_future);
+    auto r = fut.get();
+    EXPECT_TRUE(r.has_value()) << (r ? "" : r.error().message);
+    return r ? *r : http::ClientResponse{};
+  };
+
+  auto admin = create_test_user_session(database, "ns-admin", "nsadmin@ctf.test", "Admin", true);
+  auto alice = create_test_user_session(database, "ns-alice", "nsalice@ctf.test", "Alice", false);
+
+  auto ch_r = api_call("POST", "/api/v1/webhooks", &admin,
+                       nlohmann::json{
+                           {"name", "NS 测试群"},
+                           {"url", hook_url},
+                           {"body_template", R"({"title":"{{title}}","topic":"{{attr:topic}}","attrs":{{$custom_attributes}}})"},
+                           {"is_shared", true},
+                           {"is_default", true},
+                       });
+  ASSERT_EQ(ch_r.status, 201) << ch_r.body;
+
+  // Invalid custom_namespaces rejected with 400
+  auto bad_xml = api_call("POST", "/api/v1/feeds", &alice,
+                          nlohmann::json{
+                              {"name", "Bad"},
+                              {"feed_url", feed_url},
+                              {"custom_namespaces", {{"xml", "https://example.com/bad"}}},
+                          });
+  EXPECT_EQ(bad_xml.status, 400) << bad_xml.body;
+
+  auto bad_type = api_call("POST", "/api/v1/feeds", &alice,
+                           nlohmann::json{
+                               {"name", "BadType"},
+                               {"feed_url", feed_url},
+                               {"custom_namespaces", nlohmann::json::array({"rsscat"})},
+                           });
+  EXPECT_EQ(bad_type.status, 400) << bad_type.body;
+
+  // Valid feed with custom_namespaces + skip-push rule
+  auto feed_r = api_call("POST", "/api/v1/feeds", &alice,
+                         nlohmann::json{
+                             {"name", "Alice NS Blog"},
+                             {"feed_url", feed_url},
+                             {"skip_initial_items", false},
+                             {"filter_expr", R"(not attr_bool("skip-push"))"},
+                             {"custom_namespaces", {{"rsscat", "https://rsscat.buptmerak.cn/ns"}}},
+                         });
+  ASSERT_EQ(feed_r.status, 201) << feed_r.body;
+  auto feed_j = nlohmann::json::parse(feed_r.body)["feed"];
+  const auto feed_id = feed_j["id"].get<std::int64_t>();
+  EXPECT_EQ(feed_j["custom_namespaces"]["rsscat"], "https://rsscat.buptmerak.cn/ns");
+
+  // Sync poll
+  auto poll_r = api_call("POST", "/api/v1/feeds/" + std::to_string(feed_id) + "/fetch?sync=true",
+                         &alice, nlohmann::json::object());
+  ASSERT_EQ(poll_r.status, 200) << poll_r.body;
+  auto pj = nlohmann::json::parse(poll_r.body);
+  EXPECT_EQ(pj["items_new"].get<int>(), 2);
+  EXPECT_EQ(pj["items_matched"].get<int>(), 1);
+  EXPECT_EQ(pj["deliveries_enqueued"].get<int>(), 1);
+
+  // Process delivery deterministically and verify webhook body
+  auto due = database->sync([](db::Repository& repo) {
+    return repo.list_due_deliveries(time_util::now_epoch_sec() + 10, 10);
+  });
+  ASSERT_TRUE(due.has_value());
+  ASSERT_EQ(due->size(), 1U);
+  boost::asio::co_spawn(ioc, delivery_worker->process_delivery((*due)[0]), boost::asio::use_future).get();
+  {
+    std::lock_guard lock(hook_mu);
+    ASSERT_EQ(hook_bodies.size(), 1U);
+    auto hj = nlohmann::json::parse(hook_bodies[0]);
+    EXPECT_EQ(hj["title"], "SSRF Writeup");
+    EXPECT_EQ(hj["topic"], "web");
+    EXPECT_EQ(hj["attrs"]["rsscat:topic"], "web");
+  }
+
+  // Verify persisted custom_attributes on articles
+  auto arts_r = api_call("GET", "/api/v1/feeds/" + std::to_string(feed_id) + "/articles", &alice);
+  ASSERT_EQ(arts_r.status, 200) << arts_r.body;
+  auto aj = nlohmann::json::parse(arts_r.body)["articles"];
+  ASSERT_EQ(aj.size(), 2U);
+  bool saw_skip = false;
+  bool saw_push = false;
+  for (const auto& art : aj) {
+    if (art["raw_title"] == "周末随手记") {
+      saw_skip = true;
+      EXPECT_FALSE(art["matched"].get<bool>());
+      EXPECT_EQ(art["custom_attributes"]["rsscat:skip-push"], "true");
+      EXPECT_EQ(art["custom_attributes"]["rsscat:topic"], "diary");
+    } else if (art["raw_title"] == "SSRF Writeup") {
+      saw_push = true;
+      EXPECT_TRUE(art["matched"].get<bool>());
+      EXPECT_EQ(art["custom_attributes"]["rsscat:topic"], "web");
+    }
+  }
+  EXPECT_TRUE(saw_skip && saw_push);
+
+  // Preview with feed_url
+  auto prev_url = api_call("POST", "/api/v1/dsl/preview", &alice,
+                           nlohmann::json{
+                               {"filter_expr", R"(not attr_bool("skip-push"))"},
+                               {"feed_url", feed_url},
+                               {"custom_namespaces", {{"my", "https://rsscat.buptmerak.cn/ns"}}},
+                           });
+  ASSERT_EQ(prev_url.status, 200) << prev_url.body;
+  auto puj = nlohmann::json::parse(prev_url.body)["results"];
+  ASSERT_EQ(puj.size(), 2U);
+  EXPECT_EQ(puj[0]["detected_namespaces"]["rsscat"], "https://rsscat.buptmerak.cn/ns");
+  EXPECT_EQ(puj[0]["custom_attributes"]["my:skip-push"], "true");
+  EXPECT_FALSE(puj[0]["matched"].get<bool>());
+  EXPECT_TRUE(puj[1]["matched"].get<bool>());
+
+  // Preview with synthetic article.attrs
+  auto prev_art = api_call("POST", "/api/v1/dsl/preview", &alice,
+                           nlohmann::json{
+                               {"filter_expr", R"(not attr_bool("my", "skip-push"))"},
+                               {"custom_namespaces", {{"my", "https://rsscat.buptmerak.cn/ns"}}},
+                               {"article", {
+                                   {"title", "Synthetic Skip"},
+                                   {"attrs", {{"rsscat:skip-push", true}}},
+                                   {"namespaces", {{"rsscat", "https://rsscat.buptmerak.cn/ns"}}},
+                               }},
+                           });
+  ASSERT_EQ(prev_art.status, 200) << prev_art.body;
+  auto paj = nlohmann::json::parse(prev_art.body)["results"];
+  ASSERT_EQ(paj.size(), 1U);
+  EXPECT_FALSE(paj[0]["matched"].get<bool>());
+  EXPECT_EQ(paj[0]["custom_attributes"]["my:skip-push"], "true");
+
+  hook_server.stop();
+  blog_server.stop();
   api_server.stop();
   work_guard.reset();
   io_threads.clear();

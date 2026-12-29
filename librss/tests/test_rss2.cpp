@@ -183,3 +183,80 @@ TEST(Rss2Test, Cpp26ApiErgonomicsCallbacksAndDeletedNullptr) {
     ASSERT_TRUE(sres.has_value());
     EXPECT_GT(stream_diag_count, 0U);
 }
+
+TEST(Rss2Test, ParsesCustomNamespacesAndAttributesWithStreamParity) {
+    const std::string xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:rsscat="https://rsscat.buptmerak.cn/ns">
+  <channel rsscat:tier="pro" xmlns:chan="https://chan.example/ns" chan:region="cn">
+    <title>Custom NS RSS</title>
+    <link>https://example.org/</link>
+    <description>Demo</description>
+    <item rsscat:skip-push="true" skip-push="1">
+      <title>Filtered Post</title>
+      <link>https://example.org/1</link>
+      <rsscat:meta rsscat:level="draft"/>
+    </item>
+  </channel>
+</rss>)";
+
+    auto full = librss::parse(xml);
+    ASSERT_TRUE(full.has_value()) << librss::format_error(full.error());
+    ASSERT_TRUE(full->namespaces.contains("rsscat"));
+    EXPECT_EQ(full->namespaces.at("rsscat"), "https://rsscat.buptmerak.cn/ns");
+    ASSERT_TRUE(full->namespaces.contains("chan"));
+    EXPECT_EQ(full->namespaces.at("chan"), "https://chan.example/ns");
+    ASSERT_EQ(full->attributes.size(), 2U);
+    EXPECT_EQ(full->attributes[0].raw_name, "rsscat:tier");
+    EXPECT_EQ(full->attributes[0].namespace_uri, "https://rsscat.buptmerak.cn/ns");
+    EXPECT_EQ(full->attributes[0].value, "pro");
+    EXPECT_EQ(full->attributes[1].raw_name, "chan:region");
+    EXPECT_EQ(full->attributes[1].value, "cn");
+
+    ASSERT_EQ(full->items.size(), 1U);
+    ASSERT_EQ(full->items[0].attributes.size(), 2U);
+    EXPECT_EQ(full->items[0].attributes[0].raw_name, "rsscat:skip-push");
+    EXPECT_EQ(full->items[0].attributes[0].namespace_uri, "https://rsscat.buptmerak.cn/ns");
+    EXPECT_EQ(full->items[0].attributes[0].value, "true");
+    EXPECT_EQ(full->items[0].attributes[1].raw_name, "skip-push");
+    EXPECT_EQ(full->items[0].attributes[1].namespace_uri, "");
+    EXPECT_EQ(full->items[0].attributes[1].value, "1");
+    ASSERT_EQ(full->items[0].extensions.size(), 1U);
+    ASSERT_EQ(full->items[0].extensions[0].ns_attributes.size(), 1U);
+    EXPECT_EQ(full->items[0].extensions[0].ns_attributes[0].namespace_uri, "https://rsscat.buptmerak.cn/ns");
+    EXPECT_EQ(full->items[0].extensions[0].ns_attributes[0].name, "level");
+    EXPECT_EQ(full->items[0].extensions[0].ns_attributes[0].value, "draft");
+
+    std::vector<librss::Item> streamed;
+    auto meta = librss::parse_stream(xml, [&](librss::Item&& item) {
+        streamed.push_back(std::move(item));
+        return true;
+    });
+    ASSERT_TRUE(meta.has_value()) << librss::format_error(meta.error());
+    EXPECT_EQ(*meta, static_cast<const librss::FeedMetadata&>(*full));
+    EXPECT_EQ(streamed, full->items);
+}
+
+TEST(Rss2Test, LenientModePreservesUndeclaredPrefixAttributes) {
+    const std::string xml = R"(<rss version="2.0">
+  <channel>
+    <title>Undeclared NS</title>
+    <link>https://example.org/</link>
+    <description>Demo</description>
+    <item custom:skip-push="true">
+      <title>Post</title>
+      <link>https://example.org/p1</link>
+    </item>
+  </channel>
+</rss>)";
+
+    librss::ParseOptions lenient{};
+    lenient.mode = librss::ParseMode::Lenient;
+    auto res = librss::parse(xml, lenient);
+    ASSERT_TRUE(res.has_value()) << librss::format_error(res.error());
+    ASSERT_EQ(res->items.size(), 1U);
+    ASSERT_EQ(res->items[0].attributes.size(), 1U);
+    EXPECT_EQ(res->items[0].attributes[0].prefix, "custom");
+    EXPECT_EQ(res->items[0].attributes[0].name, "skip-push");
+    EXPECT_EQ(res->items[0].attributes[0].namespace_uri, "");
+    EXPECT_EQ(res->items[0].attributes[0].value, "true");
+}

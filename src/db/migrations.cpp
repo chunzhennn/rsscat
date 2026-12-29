@@ -180,6 +180,11 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 )SQL";
 
+constexpr std::string_view kMigrationV4 = R"SQL(
+ALTER TABLE feeds ADD COLUMN custom_namespaces_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE seen_articles ADD COLUMN custom_attributes_json TEXT NOT NULL DEFAULT '{}';
+)SQL";
+
 }  // namespace
 
 Result<int> run_migrations(SqliteConn& conn) {
@@ -208,6 +213,7 @@ Result<int> run_migrations(SqliteConn& conn) {
       {1, kMigrationV1},
       {2, kMigrationV2},
       {3, kMigrationV3},
+      {4, kMigrationV4},
   };
 
   for (const auto& m : migrations) {

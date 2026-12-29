@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 4.1)
 
 project(rsscat
-  VERSION 0.2.0
+  VERSION 0.3.0
   DESCRIPTION "Multi-tenant RSS blog monitor and group notification service with OAuth SSO, async DSL, libllm, and webhooks"
   LANGUAGES C CXX
 )

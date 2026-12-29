@@ -74,6 +74,23 @@ std::optional<std::string> lookup_string_var(std::string_view key, const Webhook
   if (key == "delivered_at_iso") {
     return p.delivered_at > 0 ? time_util::format_iso8601_utc(p.delivered_at) : "";
   }
+  if (key == "custom_attributes_json" || key == "attrs_json") {
+    return nlohmann::json(p.custom_attributes).dump();
+  }
+  if (key.starts_with("attr:")) {
+    const std::string_view attr_key = key.substr(5);
+    if (auto it = p.custom_attributes.find(std::string(attr_key));
+        it != p.custom_attributes.end()) {
+      return it->second;
+    }
+    if (attr_key.find(':') == std::string_view::npos) {
+      const std::string suffix = ":" + std::string(attr_key);
+      for (const auto& [k, v] : p.custom_attributes) {
+        if (k.ends_with(suffix)) return v;
+      }
+    }
+    return std::string{};
+  }
   return std::nullopt;
 }
 
@@ -85,6 +102,9 @@ std::optional<std::string> lookup_json_literal(std::string_view raw_key, const W
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& t : p.tags) arr.push_back(t);
     return arr.dump();
+  }
+  if (key == "custom_attributes" || key == "attrs") {
+    return nlohmann::json(p.custom_attributes).dump();
   }
   if (key == "published_at") return std::to_string(p.published_at);
   if (key == "delivered_at") return std::to_string(p.delivered_at);

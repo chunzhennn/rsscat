@@ -30,6 +30,7 @@ using ::librss::Enclosure;
 using ::librss::MediaThumbnail;
 using ::librss::MediaContent;
 using ::librss::Image;
+using ::librss::ExtensionAttribute;
 using ::librss::ExtensionNode;
 
 using ::librss::Item;

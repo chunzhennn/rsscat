@@ -102,3 +102,59 @@ TEST(SerializerTest, CrossFormatRss2ToAtom1AndCompactMode) {
     ASSERT_FALSE(bad.has_value());
     EXPECT_EQ(bad.error().code, librss::ErrorCode::InvalidFormatTarget);
 }
+
+TEST(SerializerTest, CustomNamespacesAndAttributesRoundTripStrict) {
+    const std::string rss_xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:rsscat="https://rsscat.buptmerak.cn/ns">
+  <channel rsscat:tier="team">
+    <title>NS Blog</title>
+    <link>https://example.org/</link>
+    <description>Custom ns test</description>
+    <item rsscat:skip-push="true" skip-push="1">
+      <title>Skip Me</title>
+      <link>https://example.org/skip</link>
+      <rsscat:meta rsscat:kind="diary"/>
+    </item>
+  </channel>
+</rss>)";
+
+    auto parsed_rss = librss::parse(rss_xml);
+    ASSERT_TRUE(parsed_rss.has_value()) << librss::format_error(parsed_rss.error());
+    auto serialized_rss = librss::serialize_rss2(*parsed_rss);
+    ASSERT_TRUE(serialized_rss.has_value()) << librss::format_error(serialized_rss.error());
+
+    librss::ParseOptions strict_opts{};
+    strict_opts.mode = librss::ParseMode::Strict;
+    auto reparsed_rss = librss::parse(*serialized_rss, strict_opts);
+    ASSERT_TRUE(reparsed_rss.has_value()) << librss::format_error(reparsed_rss.error()) << "\n"
+                                          << *serialized_rss;
+    EXPECT_EQ(reparsed_rss->attributes, parsed_rss->attributes);
+    ASSERT_EQ(reparsed_rss->items.size(), 1U);
+    EXPECT_EQ(reparsed_rss->items[0].attributes, parsed_rss->items[0].attributes);
+    EXPECT_EQ(reparsed_rss->items[0].extensions, parsed_rss->items[0].extensions);
+
+    const std::string atom_xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:rsscat="https://rsscat.buptmerak.cn/ns" rsscat:tier="team">
+  <id>urn:ns:feed</id>
+  <title>NS Atom</title>
+  <updated>2026-12-02T00:00:00Z</updated>
+  <entry rsscat:skip-push="true">
+    <id>urn:ns:1</id>
+    <title>Draft</title>
+    <updated>2026-12-02T00:00:00Z</updated>
+    <rsscat:skip-push/>
+  </entry>
+</feed>)";
+
+    auto parsed_atom = librss::parse(atom_xml);
+    ASSERT_TRUE(parsed_atom.has_value()) << librss::format_error(parsed_atom.error());
+    auto serialized_atom = librss::serialize_atom1(*parsed_atom);
+    ASSERT_TRUE(serialized_atom.has_value()) << librss::format_error(serialized_atom.error());
+    auto reparsed_atom = librss::parse(*serialized_atom, strict_opts);
+    ASSERT_TRUE(reparsed_atom.has_value()) << librss::format_error(reparsed_atom.error()) << "\n"
+                                           << *serialized_atom;
+    EXPECT_EQ(reparsed_atom->attributes, parsed_atom->attributes);
+    ASSERT_EQ(reparsed_atom->items.size(), 1U);
+    EXPECT_EQ(reparsed_atom->items[0].attributes, parsed_atom->items[0].attributes);
+    EXPECT_EQ(reparsed_atom->items[0].extensions, parsed_atom->items[0].extensions);
+}

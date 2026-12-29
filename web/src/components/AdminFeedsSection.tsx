@@ -37,6 +37,7 @@ type QuickFilter = 'all' | 'with_rules' | 'failing';
 function getFilterBadgeLabel(filterExpr: string): { label: string; hasFilter: boolean } {
   const hasFilter = filterExpr.trim().length > 0;
   const presetId = matchFilterPreset(filterExpr);
+  if (presetId === 'skip_push') return { label: '已启用 skip-push 标记跳过', hasFilter };
   if (presetId === 'no_life') return { label: '已过滤生活日常', hasFilter };
   if (presetId === 'ctf_only') return { label: '仅推 CTF / Writeup', hasFilter };
   if (presetId === 'exclude_diary') return { label: '已排除随笔总结', hasFilter };
@@ -536,6 +537,18 @@ export const AdminFeedsSection: React.FC<AdminFeedsSectionProps> = ({
                     </a>
                     {art.rendered_title && art.rendered_title !== art.raw_title && (
                       <div className="text-xs text-latte mt-0.5">原标题：{art.raw_title}</div>
+                    )}
+                    {art.custom_attributes && Object.keys(art.custom_attributes).length > 0 && (
+                      <div className="flex flex-wrap gap-1 mt-1.5">
+                        {Object.entries(art.custom_attributes).map(([k, v]) => (
+                          <span
+                            key={k}
+                            className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono bg-butter-soft/80 border border-cocoa/40 text-cocoa"
+                          >
+                            {k}: {v}
+                          </span>
+                        ))}
+                      </div>
                     )}
                   </div>
                   {art.eval_error ? (

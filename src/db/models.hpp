@@ -95,6 +95,7 @@ struct Feed {
   std::string filter_expr;
   std::string title_expr;
   std::string description_expr;
+  std::string custom_namespaces_json = "{}";
   std::string etag;
   std::string last_modified;
   bool is_seeded = false;
@@ -134,6 +135,7 @@ struct SeenArticle {
   std::string eval_error;
   std::int64_t first_seen_at = 0;
   std::int64_t last_seen_at = 0;
+  std::string custom_attributes_json = "{}";
 };
 
 struct Delivery {

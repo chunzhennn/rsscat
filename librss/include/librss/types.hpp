@@ -127,11 +127,22 @@ struct Image {
     bool operator==(const Image&) const = default;
 };
 
+struct ExtensionAttribute {
+    std::string namespace_uri;
+    std::string prefix;
+    std::string name;     // XML local_name (e.g. "skip-push")
+    std::string raw_name; // Qualified name as written (e.g. "rsscat:skip-push" or "skip-push")
+    std::string value;
+
+    bool operator==(const ExtensionAttribute&) const = default;
+};
+
 struct ExtensionNode {
     std::string namespace_uri;
     std::string prefix;
     std::string name;
     std::flat_map<std::string, std::string> attributes;
+    std::vector<ExtensionAttribute> ns_attributes{};
     std::string text;
     std::vector<ExtensionNode> children;
 

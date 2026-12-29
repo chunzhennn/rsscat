@@ -51,6 +51,7 @@ struct XmlElement {
     std::string base_url;
     SourceLocation location;
     std::vector<XmlAttribute> attributes;
+    std::vector<std::pair<std::string, std::string>> declared_namespaces;
     std::vector<std::string> text_chunks;
     std::vector<XmlElement> children;
     std::vector<XmlOrderEntry> order;
@@ -80,11 +81,12 @@ struct StreamRootInfo {
     std::string namespace_uri;
     std::string base_url;
     std::vector<XmlAttribute> attributes;
+    std::vector<std::pair<std::string, std::string>> declared_namespaces;
 };
 
 // Streaming XML reader:
 // - invokes on_root once when root element opens;
-// - for RSS 2.0 (<rss>/<channel>), streams each direct child of <channel>;
+// - for RSS 2.0 (<rss>/<channel>), invokes on_channel when <channel> opens and streams each direct child of <channel>;
 // - for Atom (<feed>) and RDF (<RDF>), streams each direct child of root;
 // - callback returns false to stop parsing early without error.
 [[nodiscard]] std::expected<void, Error>
@@ -92,6 +94,7 @@ stream_feed_elements(std::string_view utf8_xml,
                      const ParseOptions& options,
                      const DiagnosticSink& diag,
                      std::function_ref<std::expected<bool, Error>(const StreamRootInfo&)> on_root,
-                     std::function_ref<std::expected<bool, Error>(XmlElement&&)> on_child);
+                     std::function_ref<std::expected<bool, Error>(XmlElement&&)> on_child,
+                     std::function_ref<void(const StreamRootInfo&)> on_channel = [](const StreamRootInfo&) {});
 
 } // namespace librss::detail::xml

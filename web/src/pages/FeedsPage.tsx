@@ -24,6 +24,12 @@ import type { DiscoveredFeed, Feed, FeedInput, PushChannel } from '@/api/types';
 import { useAuth } from '@/auth/AuthContext';
 import { AdminFeedsSection } from '@/components/AdminFeedsSection';
 import {
+  NamespaceMapEditor,
+  nsMapToRows,
+  nsRowsToMap,
+  type NamespaceRow,
+} from '@/components/NamespaceMapEditor';
+import {
   ComicButton,
   ComicModal,
   PawPrintIcon,
@@ -62,6 +68,7 @@ export const FeedsPage: React.FC = () => {
   const [fetchingId, setFetchingId] = useState<number | null>(null);
   const [filterMode, setFilterMode] = useState<string>('all');
   const [channelTouched, setChannelTouched] = useState(false);
+  const [nsRows, setNsRows] = useState<NamespaceRow[]>([]);
   const [viewMode, setViewMode] = useState<'mine' | 'team'>('mine');
   const hasGreetedRef = useRef(false);
   const isAdmin = user?.role === 'admin';
@@ -228,6 +235,7 @@ export const FeedsPage: React.FC = () => {
     setFormError('');
     setFilterMode('all');
     setChannelTouched(false);
+    setNsRows(nsMapToRows(prefill?.custom_namespaces));
     setForm({
       name: prefill?.name ?? '',
       feed_url: prefill?.feed_url ?? '',
@@ -240,6 +248,7 @@ export const FeedsPage: React.FC = () => {
       filter_expr: '',
       title_expr: '',
       description_expr: '',
+      custom_namespaces: prefill?.custom_namespaces ?? {},
     });
     setEditorOpen(true);
   };
@@ -249,6 +258,7 @@ export const FeedsPage: React.FC = () => {
     setFormError('');
     setFilterMode(matchFilterPreset(feed.filter_expr));
     setChannelTouched(false);
+    setNsRows(nsMapToRows(feed.custom_namespaces));
     setForm({
       name: feed.name,
       feed_url: feed.feed_url,
@@ -261,6 +271,7 @@ export const FeedsPage: React.FC = () => {
       filter_expr: feed.filter_expr,
       title_expr: feed.title_expr,
       description_expr: feed.description_expr,
+      custom_namespaces: feed.custom_namespaces ?? {},
     });
     setEditorOpen(true);
   };
@@ -277,7 +288,10 @@ export const FeedsPage: React.FC = () => {
     setFormError('');
     saveMutation.mutate({
       id: editingFeed?.id,
-      data: form,
+      data: {
+        ...form,
+        custom_namespaces: nsRowsToMap(nsRows),
+      },
     });
   };
 
@@ -464,15 +478,17 @@ export const FeedsPage: React.FC = () => {
             const hasFilter = feed.filter_expr.trim().length > 0;
             const filterPresetId = matchFilterPreset(feed.filter_expr);
             const filterLabel =
-              filterPresetId === 'no_life'
-                ? '已过滤生活日常'
-                : filterPresetId === 'ctf_only'
-                  ? '仅推 CTF / Writeup'
-                  : filterPresetId === 'exclude_diary'
-                    ? '已排除随笔总结'
-                    : hasFilter
-                      ? '已设自定义过滤'
-                      : '全部文章推送';
+              filterPresetId === 'skip_push'
+                ? '已启用 skip-push 标记跳过'
+                : filterPresetId === 'no_life'
+                  ? '已过滤生活日常'
+                  : filterPresetId === 'ctf_only'
+                    ? '仅推 CTF / Writeup'
+                    : filterPresetId === 'exclude_diary'
+                      ? '已排除随笔总结'
+                      : hasFilter
+                        ? '已设自定义过滤'
+                        : '全部文章推送';
             const isFailing = feed.consecutive_failures > 0;
             const tapeColor = TAPE_COLORS[idx % TAPE_COLORS.length];
 
@@ -706,7 +722,7 @@ export const FeedsPage: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap gap-2">
-              {CTF_FILTER_PRESETS.slice(0, 3).map((preset) => (
+              {CTF_FILTER_PRESETS.slice(0, 4).map((preset) => (
                 <button
                   key={preset.id}
                   type="button"
@@ -802,6 +818,11 @@ export const FeedsPage: React.FC = () => {
                 label="文章修改后再次推送"
                 description="同一篇文章后续改动内容时再往群里提醒一次"
               />
+
+              <div className="pt-3 border-t border-dashed border-latte-light/80 space-y-2">
+                <div className="text-xs font-bold text-cocoa">自定义 XML 命名空间映射（选填）</div>
+                <NamespaceMapEditor rows={nsRows} onChange={setNsRows} />
+              </div>
             </div>
           </details>
 
@@ -851,6 +872,18 @@ export const FeedsPage: React.FC = () => {
                     </a>
                     {art.rendered_title && art.rendered_title !== art.raw_title && (
                       <div className="text-xs text-latte mt-0.5">原标题：{art.raw_title}</div>
+                    )}
+                    {art.custom_attributes && Object.keys(art.custom_attributes).length > 0 && (
+                      <div className="flex flex-wrap gap-1 mt-1.5">
+                        {Object.entries(art.custom_attributes).map(([k, v]) => (
+                          <span
+                            key={k}
+                            className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono bg-butter-soft/80 border border-cocoa/40 text-cocoa"
+                          >
+                            {k}: {v}
+                          </span>
+                        ))}
+                      </div>
                     )}
                   </div>
                   {art.eval_error ? (

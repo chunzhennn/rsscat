@@ -2,7 +2,7 @@ import type { DslFunctionSpec } from '@/api/types';
 
 export interface DslVarDoc {
   token: string;
-  type: 'string' | 'list<string>' | 'number';
+  type: 'string' | 'list<string>' | 'number' | 'map<string, string>';
   label: string;
   desc: string;
 }
@@ -26,7 +26,7 @@ export interface DslOperatorGroup {
   items: DslOperatorItem[];
 }
 
-export type DslFunctionCategory = 'match' | 'transform' | 'fetch' | 'llm';
+export type DslFunctionCategory = 'match' | 'attr' | 'transform' | 'fetch' | 'llm';
 
 export interface DslFunctionDoc {
   name: string;
@@ -110,6 +110,12 @@ export const DSL_SHORTCUT_VARS: DslVarDoc[] = [
   { token: 'tags', type: 'list<string>', label: '文章标签列表', desc: '分类/标签数组，可配合 has_tag() 或 in' },
   { token: 'author', type: 'string', label: '主作者', desc: '首位作者名称' },
   { token: 'authors', type: 'list<string>', label: '全部作者列表', desc: '可用 join(authors, ", ") 拼接' },
+  {
+    token: 'attrs',
+    type: 'map<string, string>',
+    label: '自定义属性字典',
+    desc: '文章自定义 XML 属性与扩展标签字典，可通过 attrs["skip-push"] 或 attr_bool("skip-push") 读取',
+  },
 ];
 
 export const DSL_ARTICLE_VARS: DslVarDoc[] = [
@@ -122,6 +128,18 @@ export const DSL_ARTICLE_VARS: DslVarDoc[] = [
   { token: 'article.author', type: 'string', label: '主作者', desc: '同快捷变量 author' },
   { token: 'article.authors', type: 'list<string>', label: '作者列表', desc: '同快捷变量 authors' },
   { token: 'article.tags', type: 'list<string>', label: '标签列表', desc: '同快捷变量 tags' },
+  {
+    token: 'article.attrs',
+    type: 'map<string, string>',
+    label: '自定义属性字典',
+    desc: '同快捷变量 attrs，支持 attrs["rsscat:skip-push"] 下标访问',
+  },
+  {
+    token: 'article.namespaces',
+    type: 'map<string, string>',
+    label: '文章命名空间映射',
+    desc: '文章自定义属性或扩展节点关联的 XML 命名空间（prefix -> URI）',
+  },
   { token: 'article.published_at', type: 'string', label: '发布时间', desc: 'ISO / Feed 发布时间字符串' },
   { token: 'article.updated_at', type: 'string', label: '更新时间', desc: 'Feed 更新时间字符串' },
   { token: 'article.word_count', type: 'number', label: '正文词数', desc: '按空白切分的正文词数估算' },
@@ -132,6 +150,18 @@ export const DSL_FEED_VARS: DslVarDoc[] = [
   { token: 'feed.url', type: 'string', label: '订阅地址', desc: '当前 RSS / Atom 的 URL' },
   { token: 'feed.link', type: 'string', label: '博客主页', desc: '订阅源对应的网站主页链接' },
   { token: 'feed.language', type: 'string', label: '站点语言', desc: 'Feed 声明的语言代码（如 zh-CN、en）' },
+  {
+    token: 'feed.attrs',
+    type: 'map<string, string>',
+    label: '频道自定义属性',
+    desc: '博客频道级（<channel> / <feed>）自定义属性与扩展标签字典',
+  },
+  {
+    token: 'feed.namespaces',
+    type: 'map<string, string>',
+    label: '声明的命名空间',
+    desc: 'Feed 根节点声明的自定义 XML 命名空间（prefix -> URI）',
+  },
 ];
 
 export const DSL_OPERATOR_GROUPS: DslOperatorGroup[] = [
@@ -206,6 +236,12 @@ export const DSL_OPERATOR_GROUPS: DslOperatorGroup[] = [
         example: 'tags[0] ?? "未分类"',
       },
       {
+        op: 'map["key"] / "key" in attrs',
+        insert: 'attrs["rsscat:skip-push"]',
+        desc: '通过字符串键访问自定义属性字典，键不存在返回 null；也支持 in 判断键是否存在。',
+        example: '("rsscat:skip-push" in attrs) ? attrs["rsscat:skip-push"] : "false"',
+      },
+      {
         op: 'x.fn(...)',
         desc: '任意内置函数都支持方法链写法，等价于 fn(x, ...)',
         example: 'plain_content.trim().truncate(500)',
@@ -222,6 +258,7 @@ export const DSL_OPERATOR_GROUPS: DslOperatorGroup[] = [
 export const FUNCTION_CATEGORY_LABELS: Record<DslFunctionCategory | 'all', string> = {
   all: '全部函数',
   match: '文本匹配',
+  attr: '自定义属性与 NS',
   transform: '文本处理',
   fetch: '网页抓取',
   llm: 'LLM 摘要与判断',
@@ -233,7 +270,7 @@ const BUILTIN_FUNCTION_META: Record<
 > = {
   contains: {
     category: 'match',
-    desc: '检查字符串是否包含子串（区分大小写），或列表是否包含指定元素。',
+    desc: '检查字符串是否包含子串（区分大小写）、列表是否包含指定元素，或属性字典是否包含指定键。',
     example: 'contains(title, "Writeup")',
   },
   icontains: {
@@ -260,6 +297,36 @@ const BUILTIN_FUNCTION_META: Record<
     category: 'match',
     desc: '忽略大小写检查文章 tags 中是否包含某个标签/分类。',
     example: 'has_tag("CTF")',
+  },
+  attr: {
+    category: 'attr',
+    desc: '读取文章自定义 XML 属性或扩展节点文本（支持 attr(name) 或 attr(ns, name)），不存在返回 null。',
+    example: 'attr("rsscat:topic") ?? "未分类"',
+  },
+  has_attr: {
+    category: 'attr',
+    desc: '检查文章是否存在指定自定义属性或扩展节点（忽略属性值真假）。',
+    example: 'has_attr("rsscat", "draft")',
+  },
+  attr_bool: {
+    category: 'attr',
+    desc: '按 XML 布尔语义读取自定义属性（true/1/yes/自闭合空标签为真，false/0/no/缺失为假）。',
+    example: 'not attr_bool("skip-push")',
+  },
+  attr_list: {
+    category: 'attr',
+    desc: '当文章包含多个同名自定义扩展标签时返回列表 list<string>（无匹配返回 []）。',
+    example: 'contains(attr_list("rsscat:audience"), "public")',
+  },
+  feed_attr: {
+    category: 'attr',
+    desc: '读取博客频道级（<channel> / <feed>）自定义属性或扩展节点文本，不存在返回 null。',
+    example: 'feed_attr("rsscat:tier")',
+  },
+  has_feed_attr: {
+    category: 'attr',
+    desc: '检查博客频道级是否存在指定自定义属性或扩展节点。',
+    example: 'has_feed_attr("rsscat:verified")',
   },
   truncate: {
     category: 'transform',
@@ -293,7 +360,7 @@ const BUILTIN_FUNCTION_META: Record<
   },
   len: {
     category: 'transform',
-    desc: '返回列表的元素个数，或字符串的字节长度。',
+    desc: '返回列表的元素个数、属性字典的键值对数量，或字符串的字节长度。',
     example: 'len(tags) > 0',
   },
   join: {
@@ -339,19 +406,25 @@ const BUILTIN_FUNCTION_META: Record<
 };
 
 const FALLBACK_FUNCTIONS: DslFunctionSpec[] = [
-  { name: 'contains', signature: 'contains(text_or_list, sub)', description: '', example: 'contains(title, "Writeup")' },
+  { name: 'contains', signature: 'contains(text_or_list_or_map, sub)', description: '', example: 'contains(title, "Writeup")' },
   { name: 'icontains', signature: 'icontains(text, sub)', description: '', example: 'icontains(title, "ctf")' },
   { name: 'starts_with', signature: 'starts_with(text, prefix)', description: '', example: 'starts_with(title, "[WP]")' },
   { name: 'ends_with', signature: 'ends_with(text, suffix)', description: '', example: 'ends_with(link, ".html")' },
   { name: 'matches', signature: 'matches(text, regex)', description: '', example: 'matches(title, "(?i)ctf|writeup")' },
   { name: 'has_tag', signature: 'has_tag(tag)', description: '', example: 'has_tag("CTF")' },
+  { name: 'attr', signature: 'attr(name) / attr(ns, name)', description: '', example: 'attr("rsscat:topic") ?? "未分类"' },
+  { name: 'has_attr', signature: 'has_attr(name) / has_attr(ns, name)', description: '', example: 'has_attr("rsscat", "draft")' },
+  { name: 'attr_bool', signature: 'attr_bool(name) / attr_bool(ns, name)', description: '', example: 'not attr_bool("skip-push")' },
+  { name: 'attr_list', signature: 'attr_list(name) / attr_list(ns, name)', description: '', example: 'contains(attr_list("rsscat:audience"), "public")' },
+  { name: 'feed_attr', signature: 'feed_attr(name) / feed_attr(ns, name)', description: '', example: 'feed_attr("rsscat:tier")' },
+  { name: 'has_feed_attr', signature: 'has_feed_attr(name) / has_feed_attr(ns, name)', description: '', example: 'has_feed_attr("rsscat:verified")' },
   { name: 'truncate', signature: 'truncate(text, max_chars)', description: '', example: 'truncate(plain_content, 500)' },
   { name: 'strip_html', signature: 'strip_html(html)', description: '', example: 'strip_html(content)' },
   { name: 'trim', signature: 'trim(text)', description: '', example: 'trim(title)' },
   { name: 'lower', signature: 'lower(text)', description: '', example: 'lower(author)' },
   { name: 'upper', signature: 'upper(text)', description: '', example: 'upper(feed.language)' },
   { name: 'replace', signature: 'replace(text, old, new)', description: '', example: 'replace(title, "[草稿] ", "")' },
-  { name: 'len', signature: 'len(text_or_list)', description: '', example: 'len(tags) > 0' },
+  { name: 'len', signature: 'len(text_or_list_or_map)', description: '', example: 'len(tags) > 0' },
   { name: 'join', signature: 'join(list, separator)', description: '', example: 'join(tags, ", ")' },
   { name: 'coalesce', signature: 'coalesce(a, b, ...)', description: '', example: 'coalesce(summary, plain_content, title)' },
   { name: 'str', signature: 'str(value)', description: '', example: 'str(article.word_count)' },
@@ -385,6 +458,16 @@ export const DSL_RECIPES: DslRecipe[] = [
     desc: '跳过带「生活/日常/随笔」标签或标题含日常碎碎念的博文，简介默认控制在 500 字以内。',
     filter_expr:
       'not (has_tag("生活") or has_tag("日常") or has_tag("随笔") or icontains(title, "日常") or icontains(title, "碎碎念"))',
+    title_expr: '',
+    description_expr: '',
+  },
+  {
+    id: 'skip-push-custom-attr',
+    title: '按文章自定义 skip-push 属性静默跳过',
+    badge: '自定义 NS',
+    tone: 'matcha',
+    desc: '配合博客 RSS/Atom 中的 rsscat:skip-push="true" 属性或 <rsscat:skip-push/> 标签，精准控制单篇文章不发群。',
+    filter_expr: 'not attr_bool("skip-push")',
     title_expr: '',
     description_expr: '',
   },
@@ -433,3 +516,51 @@ export const DSL_RECIPES: DslRecipe[] = [
     usesLlm: true,
   },
 ];
+
+export interface CustomNsGuideSnippet {
+  id: string;
+  title: string;
+  badge: string;
+  desc: string;
+  xml: string;
+  filter_expr: string;
+}
+
+export const CUSTOM_NS_GUIDE_SNIPPETS: CustomNsGuideSnippet[] = [
+  {
+    id: 'atom-attr',
+    title: 'Atom 1.0 属性写法（推荐）',
+    badge: 'Atom 1.0',
+    desc: '在 <feed> 声明 xmlns:rsscat，并在不想推送到群的 <entry> 上加上 rsscat:skip-push="true"。Hexo/Hugo 可在文章 Frontmatter 里加 skip_push: true 再由模板输出。',
+    xml: `<feed xmlns="http://www.w3.org/2005/Atom" xmlns:rsscat="https://rsscat.buptmerak.cn/ns">
+  <entry rsscat:skip-push="true" rsscat:topic="life">
+    <id>https://alice.blog/posts/weekend</id>
+    <title>周末随记</title>
+    <updated>2026-04-12T10:00:00Z</updated>
+  </entry>
+</feed>`,
+    filter_expr: 'not attr_bool("skip-push")',
+  },
+  {
+    id: 'rss2-attr-or-elem',
+    title: 'RSS 2.0 属性或扩展子元素写法',
+    badge: 'RSS 2.0',
+    desc: '同时支持 <item rsscat:skip-push="true"> 属性写法，以及 <rsscat:skip-push>true</rsscat:skip-push> 或自闭合 <rsscat:skip-push/> 标签写法。',
+    xml: `<rss version="2.0" xmlns:rsscat="https://rsscat.buptmerak.cn/ns">
+  <channel>
+    <title>Alice Blog</title>
+    <item rsscat:skip-push="true">
+      <title>日常碎碎念</title>
+      <link>https://alice.blog/diary-1</link>
+    </item>
+    <item>
+      <title>草稿（子标签写法）</title>
+      <link>https://alice.blog/draft-2</link>
+      <rsscat:skip-push/>
+    </item>
+  </channel>
+</rss>`,
+    filter_expr: 'not attr_bool("skip-push")',
+  },
+];
+

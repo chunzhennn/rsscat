@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <variant>
@@ -10,9 +11,10 @@ namespace rsscat::dsl {
 
 struct Value;
 using List = std::vector<Value>;
+using Map = std::map<std::string, Value>;
 
 struct Value {
-  using Storage = std::variant<std::monostate, bool, std::int64_t, double, std::string, List>;
+  using Storage = std::variant<std::monostate, bool, std::int64_t, double, std::string, List, Map>;
   Storage data = std::monostate{};
 
   Value() = default;
@@ -24,6 +26,7 @@ struct Value {
   Value(std::string s) : data(std::move(s)) {}
   Value(const char* s) : data(std::string(s)) {}
   Value(List l) : data(std::move(l)) {}
+  Value(Map m) : data(std::move(m)) {}
 
   [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::monostate>(data); }
   [[nodiscard]] bool is_bool() const noexcept { return std::holds_alternative<bool>(data); }
@@ -32,6 +35,7 @@ struct Value {
   [[nodiscard]] bool is_number() const noexcept { return is_int() || is_double(); }
   [[nodiscard]] bool is_string() const noexcept { return std::holds_alternative<std::string>(data); }
   [[nodiscard]] bool is_list() const noexcept { return std::holds_alternative<List>(data); }
+  [[nodiscard]] bool is_map() const noexcept { return std::holds_alternative<Map>(data); }
 
   [[nodiscard]] bool as_bool() const noexcept {
     if (auto* b = std::get_if<bool>(&data)) return *b;
@@ -39,6 +43,7 @@ struct Value {
     if (auto* d = std::get_if<double>(&data)) return *d != 0.0;
     if (auto* s = std::get_if<std::string>(&data)) return !s->empty();
     if (auto* l = std::get_if<List>(&data)) return !l->empty();
+    if (auto* m = std::get_if<Map>(&data)) return !m->empty();
     return false;
   }
 
@@ -46,6 +51,7 @@ struct Value {
     if (is_null()) return true;
     if (auto* s = std::get_if<std::string>(&data)) return s->empty();
     if (auto* l = std::get_if<List>(&data)) return l->empty();
+    if (auto* m = std::get_if<Map>(&data)) return m->empty();
     return false;
   }
 
@@ -77,6 +83,7 @@ struct Value {
       }
       return out;
     }
+    if (std::holds_alternative<Map>(data)) return to_json().dump();
     return {};
   }
 
@@ -90,6 +97,11 @@ struct Value {
       nlohmann::json arr = nlohmann::json::array();
       for (const auto& elem : *l) arr.push_back(elem.to_json());
       return arr;
+    }
+    if (auto* m = std::get_if<Map>(&data)) {
+      nlohmann::json obj = nlohmann::json::object();
+      for (const auto& [k, v] : *m) obj[k] = v.to_json();
+      return obj;
     }
     return nullptr;
   }
@@ -108,6 +120,16 @@ struct Value {
       if (a.size() != b.size()) return false;
       for (std::size_t i = 0; i < a.size(); ++i) {
         if (!a[i].equals(b[i])) return false;
+      }
+      return true;
+    }
+    if (is_map()) {
+      const auto& a = std::get<Map>(data);
+      const auto& b = std::get<Map>(other.data);
+      if (a.size() != b.size()) return false;
+      for (const auto& [k, v] : a) {
+        const auto it = b.find(k);
+        if (it == b.end() || !v.equals(it->second)) return false;
       }
       return true;
     }
